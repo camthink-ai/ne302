@@ -37,6 +37,14 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   (`wait_for_event`, `get_acked_msg_id`) no longer fakes success when
   `data_report_qos` reads 0 — records cannot be marked SENT without a real
   PUBACK.
+- **Upload-failure semantics**: when the upload of a captured photo fails
+  (link down, puback timeout) the photo is kept pending and retransmitted
+  by the coordinator, the placement latch still opens (the same placement
+  is never re-captured — no duplicate photos), and the LED does **not**
+  blink (a failed send never reports success).
+- **Per-message PUBACK matching**: a photo is confirmed sent only when the
+  broker acks **its own** message id (`puback_match` unit); stale pubacks
+  of older publishes are dropped and never confirm a newer photo.
 - **MQTT robustness (347–351 lineage)**: `ms_network_t` magic guard
   (mitigation for an out-of-bounds writer that corrupted slab-pool lock
   fields; *mitigation only — see limitations*), cooperative MQTT stop with
@@ -80,8 +88,10 @@ erase for self-heal rebuild; `docsnap/ACCEPTANCE.md` §0 runbook. Host test
 suite (`docsnap/test_docsnap_host.c`, 14 suites incl. the T14 never-jam
 regression) passes.
 
-**Version**: 4.3.1.351 (fix commit `7602388e`, branch tip `65222d0a`).
+**Version**: 4.3.1.352 (fix commits `7602388e` qos confirmation closure,
+`4bbb751a` upload-failure semantics + per-message puback; branch tip
+`4bbb751a`).
 
 **Deployment status**: the device fleet baseline runs 4.3.1.350 (six-day
-soak); 4.3.1.351 is built, host-tested and submitted as the code-final
+soak); 4.3.1.352 is built, host-tested and submitted as the code-final
 candidate — device flashing is a separate, individually authorized step.
