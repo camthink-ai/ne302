@@ -4,7 +4,7 @@
 
 **产品语义变更（Harry 2026-11-24 拍板，本 rev 追记）**：灯光反馈 = **照片成功发送即闪一次，不等 NeoMind 回执**。原定义"闪 = NeoMind 确认收到"作废。变更动机：发送成功即对用户有效的即时反馈；NeoMind 回执依赖规则配置，且回执不到时旧语义会让在途槽永久占位（见 §2 卡死缺陷）。
 
-部署基线：**App 4.3.1.350**（SWD 双槽；6 天浸泡：397 拍/397 闪/0 卡死/0 护栏事件）。分支 `feat/ne302-docsnap-neomind`（fork `harryhua-ai/ne301`），HEAD=`2a9e8015`（347→348→349→350 四提交血缘）。
+部署基线：**App 4.3.1.351**（350+QoS 确认侧闭合；350 交付版有 6 天浸泡：397 拍/397 闪/0 卡死/0 护栏事件）。分支 `feat/ne302-docsnap-neomind`（fork `harryhua-ai/ne301`），351 提交=`7602388e`（347→348→349→350→351 血缘）。
 
 ## 1. 复用面
 
@@ -48,7 +48,7 @@ duty 20%/250ms 单次；save→override→blink→settle 400ms→`set_brightness
 
 - **保留的运行依赖**：DocPresence FP32 触发链（pp_doc_presence/nn.c f32 转换/曝光归一化 video_ai_node——实况检出实测依赖）、`nn_get_model_output_buffer`（上游已有）；INT8 实验（339/340）与纯取证代码已剥离。
 - **缺陷修复血缘（四提交）**：
-  1. `9b3a8db8`（347）：ms_network_t magic 护栏——外部越界写者曾写坏 slab 池锁字段致两次 HardFatal（写者未定罪），护栏把崩溃转为拒操作+取证日志；连接任务 exit_ack 铺垫。
+  1. `9b3a8db8`（347）：ms_network_t magic 护栏——外部越界写者曾写坏 slab 池锁字段致两次 HardFatal（写者未定罪），护栏把 handle 失效时的崩溃转为拒操作+取证日志；连接任务 exit_ack 铺垫。**护栏边界（如实）**：仅校验 magic 字段——若越界写把锁句柄写坏而 magic 保持完好，仍可发生原 HardFault；6 天零事件是运行证据，不构成"必然拦截"的承诺。
   2. `ba9ca872`（348）：协作式停止（2s 等退出+必 terminate 回收线程对象——osThreadExit 单独退出会占死静态栈致 osThreadNew 永久失败）；deinit 顺序修复（先 close 后清 magic，347 曾自伤致 CORRUPT 日志+fd 泄漏）；发即闪。
   3. `4585d138`（349）：发布即 consumed（消除 inflight 卡死）；播种 consumed；%lu 日志修复；宿主测试重写+T14 卡死回归（6 次放取=6 拍 6 闪）。
   4. `2a9e8015`（350）：图片发布 QoS≥1 钳制（三路径）。
@@ -60,4 +60,4 @@ duty 20%/250ms 单次；save→override→blink→settle 400ms→`set_brightness
 
 ## 7. 如实声明
 
-①触发阈值=运行阈值（0.30）；模型决策面对摆位敏感（混沌盆地，11-24 调查归档于 docdetect 证据目录），部署基线=4/6、4/10 @0.30。②响应秒级：检出→闪灯全程实测 2.9–5.3s。③抓拍实跑 720p（§1），4MP 路径未打通，字迹清晰度口径以 720p 实拍为准。④SENT 不补闪、补传成功不闪。⑤图片发布 QoS 钳制 ≥1（350）；通用 report 主题 QoS 仍随配置；上传模式禁止 LOCAL_ONLY/METADATA_ONLY（degraded 门控+ERROR 日志）。⑥NeoMind 侧 photo_ack 规则未配置（本部署 ack 流量为 0）——发即闪语义下不构成功能缺口，ack 通道保持可用。⑦越界写者未定罪：护栏看护下 6 天零事件，若再现会有 CORRUPT 日志+精确时间窗。
+①触发阈值=运行阈值（0.30）；模型决策面对摆位敏感（混沌盆地，11-24 调查归档于 docdetect 证据目录），部署基线=4/6、4/10 @0.30。②响应秒级：检出→闪灯全程实测 2.9–5.3s。③抓拍实跑 720p（§1），4MP 路径未打通，字迹清晰度口径以 720p 实拍为准。④SENT 不补闪、补传成功不闪。⑤图片发布 QoS 钳制 ≥1（350）；通用 report 主题 QoS 仍随配置；上传模式禁止 LOCAL_ONLY/METADATA_ONLY（degraded 门控+ERROR 日志）。⑥NeoMind 侧 photo_ack 规则未配置（本部署 ack 流量为 0）——发即闪语义下不构成功能缺口，ack 通道保持可用。⑦越界写者未定罪：magic 护栏只覆盖 handle 失效（magic 被破坏）情形，锁字段被写坏而 magic 完好时仍可能原样 HardFault——护栏是拒操作+取证的缓解，不是拦截保证；6 天零事件为运行观察值。若再现会有 CORRUPT 日志+精确时间窗。⑧QoS 发布与确认已闭合（351）：`wait_for_event`/`get_acked_msg_id` 的 qos==0 假成功捷径已删（发布钳 1 后 PUBACK 事件必然真实触发），分块数据块与头同用钳制值。
