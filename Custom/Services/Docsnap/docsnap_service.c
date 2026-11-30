@@ -13,8 +13,9 @@
  *             unknown ids and id-less acks are rejected and logged.  NeoMind
  *             side fires the ack from the post-storage image event, so the
  *             ack proves full receipt (protocol evidence: docsnap/DESIGN.md).
- *   LED:      soft PWM blink once per confirmed photo; previous brightness
- *             and configuration are saved and restored afterwards (A §2).
+ *   LED:      soft PWM blink once per successfully published photo (Harry
+ *             2026-11-24: blink on send, do not wait for the ack); previous
+ *             brightness and configuration are saved and restored afterwards.
  *   Upload:   retry/persistence owned by upload_coordinator; this service
  *             never re-queues or re-captures.
  *
@@ -307,6 +308,7 @@ static void docsnap_fire_capture(void)
     g_docsnap.abs_count = 0;
     LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %llu ms)",
                  slot->image_id, (unsigned long long)resp.duration_ms);
+    docsnap_soft_blink();
 }
 
 static void docsnap_handle_ack(void)
@@ -358,9 +360,8 @@ static void docsnap_handle_ack(void)
     }
 
     LOG_SVC_INFO("docsnap: photo_ack confirmed (id=%s)", ack_id);
-    docsnap_soft_blink();
-    /* keep image_id so duplicate acks are recognisable; consumed frees the
-     * slot for the next capture */
+    /* blink moved to publish-success (Harry 2026-11-24); the ack still frees
+     * the inflight slot and dedupes */
     match->consumed = AICAM_TRUE;
 }
 

@@ -598,8 +598,8 @@ void ms_network_deinit(ms_network_handle_t network)
     if (network == NULL) return;
     if (!ms_network_handle_valid(network, "deinit")) return;
 
-    network->magic = 0;
-    ms_network_close(network);
+    ms_network_close(network); /* close the socket while the magic is still valid */
+    network->magic = 0; /* double-deinit guard: a second call must refuse */
     xSemaphoreTake(network->rx_lock, portMAX_DELAY);
     xSemaphoreTake(network->tx_lock, portMAX_DELAY);
     if (network->tls_enable_flag) {

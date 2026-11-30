@@ -1355,9 +1355,24 @@ aicam_result_t mqtt_service_stop(void)
     
     LOG_SVC_INFO("Stopping MQTT Service...");
     
-    // Stop connection task
+    // Stop connection task — cooperatively. A bare osThreadTerminate can kill
+    // the task while it holds a slab/heap/lwIP lock and corrupt allocator
+    // state (2026-11-24 HardFault pair; docsnap/evidence/detect_diag_1124).
+    // video_pipeline.c uses the same signal-wait-force-kill idiom.
     if (g_mqtt_service.connect_task_handle != NULL) {
         g_mqtt_service.connect_task_running = AICAM_FALSE;
+        int waited_ms = 0;
+        while (!g_mqtt_service.connect_task_exit_ack && waited_ms < 2000) {
+            osDelay(50);
+            waited_ms += 50;
+        }
+        if (!g_mqtt_service.connect_task_exit_ack) {
+            LOG_SVC_WARN("MQTT connection task did not exit in 2s, force-terminating (last resort)");
+        }
+        /* Terminate even after a cooperative exit: osThreadExit alone leaves
+         * the thread object (holding our static stack) allocated, and the next
+         * osThreadNew with the same stack_mem then fails permanently.  At this
+         * point the thread is already dead, so terminate only reclaims. */
         osThreadTerminate(g_mqtt_service.connect_task_handle);
         g_mqtt_service.connect_task_handle = NULL;
         LOG_SVC_INFO("MQTT connection task stopped");
