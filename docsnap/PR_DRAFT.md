@@ -63,8 +63,9 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
 
 ## Known limitations
 
-- Capture resolution is the live pipe1 value (**1280×720**); the 4MP
-  (2688×1520) path is not wired yet — pending product decision.
+- Capture resolution is the live pipe1 value (**1280×720**) — accepted as
+  the official delivery spec (Harry 2026-11-30); the 4MP (2688×1520) path
+  is deferred to a separate follow-up item.
 - The memory guard validates only the handle magic; lock-field corruption
   with intact magic can still fault (root writer not identified; guarded
   operation has 6 clean days).
