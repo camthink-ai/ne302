@@ -20,6 +20,7 @@
  */
 
 #include "upload_coordinator.h"
+#include "puback_match.h"
 
 #include "cJSON.h"
 #include "cmsis_os2.h"
@@ -43,6 +44,19 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include <time.h>
+
+/* puback_match callbacks (App 352): see puback_match.h. */
+static uint64_t uc_now_uptime_ms(void)
+{
+    return rtc_get_uptime_ms();
+}
+
+static int uc_pop_acked_msg_id(int *mid, uint32_t wait_ms, void *ctx)
+{
+    (void)ctx;
+    return mqtt_service_get_acked_msg_id(mid, wait_ms) == AICAM_OK;
+}
+
 
 /* Verbose [UPLOAD] diagnostic logs. Default OFF - set to 1 to trace init,
  * space checks, enqueue/dispatch, network waits, and flush passes. Key
@@ -2799,8 +2813,12 @@ static void do_flush_pass(void)
                 int mid = -1;
                 aicam_result_t pr = record_publish_mqtt(fs, ids[i], &mid);
                 if (pr == AICAM_OK) {
-                    int am = 0;
-                    if (mqtt_service_get_acked_msg_id(&am, FLUSH_ACK_TIMEOUT_MS) == AICAM_OK) {
+                    /* App 352 (A review): the record is SENT only when the
+                     * puback for ITS message id arrives - a stale puback of
+                     * an older publish must not confirm it. */
+                    if (mid > 0 && puback_match_wait(mid, FLUSH_ACK_TIMEOUT_MS,
+                                                     uc_now_uptime_ms,
+                                                     uc_pop_acked_msg_id, NULL)) {
                         (void)move_record(fs, ids[i], RECORD_STATE_PENDING, RECORD_STATE_SENT);
                         ctx.successes++;
                     } else { record_mark_failed(fs, ids[i], "ack_timeout"); ctx.failures++; }

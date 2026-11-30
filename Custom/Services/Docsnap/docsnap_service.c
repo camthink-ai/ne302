@@ -13,9 +13,12 @@
  *             unknown ids and id-less acks are rejected and logged.  NeoMind
  *             side fires the ack from the post-storage image event, so the
  *             ack proves full receipt (protocol evidence: docsnap/DESIGN.md).
- *   LED:      soft PWM blink once per successfully published photo (Harry
- *             2026-11-24: blink on send, do not wait for the ack); previous
- *             brightness and configuration are saved and restored afterwards.
+ *   LED:      soft PWM blink once per successfully published photo, only
+ *             when the publish is confirmed by the matching PUBACK (Harry
+ *             2026-11-24: blink on send, do not wait for the NeoMind ack;
+ *             App 352: upload failure keeps the photo pending, never blinks,
+ *             and never re-captures the same placement); brightness and
+ *             configuration are saved and restored afterwards.
  *   Upload:   retry/persistence owned by upload_coordinator; this service
  *             never re-queues or re-captures.
  *
@@ -286,36 +289,45 @@ static void docsnap_fire_capture(void)
     LOG_SVC_INFO("docsnap: firing capture (state=%s)", state_str(g_docsnap.state));
     aicam_result_t r = system_service_capture_request(&req, &resp);
     docsnap_log_stack_watermark();
-    if (r != AICAM_OK) {
-        /* busy / OTA / camera error: placement latch NOT opened - the next
-         * valid detection retries.  One capture per placement is preserved
-         * by opening the latch only on success. */
-        LOG_SVC_WARN("docsnap: capture failed %d - latch not opened, next detection retries", r);
+
+    /* App 352 (A review, "上传失败不闪灯、保留图片且不重复抓拍"): the
+     * response image_id is empty unless THIS round actually produced a photo
+     * (system_service clears it at entry).  So:
+     *   - empty id  = nothing captured (busy / OTA / camera error): latch
+     *     NOT opened, the next valid detection retries;
+     *   - id + OK   = captured AND published (puback-matched): latch opens,
+     *     blink once (blink-on-send, Harry 2026-11-24);
+     *   - id + FAIL = captured but the upload failed (link down / puback
+     *     timeout): the photo is persisted by the coordinator (kept PENDING,
+     *     retransmitted without docsnap involvement) - latch STILL opens so
+     *     the same placement never re-captures (no duplicate photos), and
+     *     there is NO blink (a failed send must not report success). */
+    if (resp.image_id[0] == '\0') {
+        LOG_SVC_WARN("docsnap: capture failed %d - no photo this round, "
+                     "latch not opened, next detection retries", r);
         return;
     }
 
-    /* A fix 2: a successful capture transaction MUST carry a non-empty id -
-     * without it the photo can never be correlated with a photo_ack. */
-    if (resp.image_id[0] == '\0') {
-        LOG_SVC_ERROR("docsnap: capture ok but empty image_id - cannot track, "
-                      "treat as failure (latch not opened)");
-        return;
-    }
     strncpy(slot->image_id, resp.image_id, sizeof(slot->image_id) - 1);
     slot->image_id[sizeof(slot->image_id) - 1] = '\0';
-    /* Harry 2026-11-24: blink on send.  The capture request is fast-fail, so
-     * OK here means MQTT was up and the publish path ran - the photo has left
-     * the device.  The slot is therefore consumed immediately: with blink-on-
-     * send there is nothing left to wait for, and an ack that arrives late
-     * still dedupes (logged as duplicate).  This also removes the old jam:
-     * with acks never arriving, 4 un-consumed slots used to block every new
-     * capture forever ("inflight table full"). */
+    /* Blink-on-send (Harry 2026-11-24): a successfully published photo has
+     * nothing left to wait for, so the slot is consumed immediately; a late
+     * ack still dedupes (logged as duplicate).  This also removes the old
+     * jam: with acks never arriving, 4 un-consumed slots used to block every
+     * new capture forever ("inflight table full"). */
     slot->consumed = AICAM_TRUE;
     g_docsnap.state = DOCSNAP_ST_PLACED;   /* latch: one capture per placement */
     g_docsnap.abs_count = 0;
-    LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %lu ms)",
-                 slot->image_id, (unsigned long)resp.duration_ms);
-    docsnap_soft_blink();
+
+    if (r == AICAM_OK) {
+        LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %lu ms)",
+                     slot->image_id, (unsigned long)resp.duration_ms);
+        docsnap_soft_blink();
+    } else {
+        LOG_SVC_WARN("docsnap: captured id=%s -> PLACED (upload failed %d - "
+                     "photo kept PENDING, no blink, no re-capture)",
+                     slot->image_id, (int)r);
+    }
 }
 
 static void docsnap_handle_ack(void)

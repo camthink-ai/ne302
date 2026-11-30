@@ -29,6 +29,7 @@ osThreadId_t harness_osThreadNew_hook(void(*fn)(void*),void *arg,const void *a){
 static int  fake_capture_calls;
 static char fake_next_id[80];                 /* id the fake capture returns */
 static aicam_result_t fake_capture_result;
+static int  fake_capture_fill_id_on_fail;     /* App 352: photo captured but upload failed */
 aicam_result_t system_service_capture_request(const system_capture_request_t *req,
                                               system_capture_response_t *resp)
 {
@@ -37,7 +38,8 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
         resp->result = fake_capture_result;
         resp->duration_ms = 123;
         snprintf(resp->image_id, sizeof(resp->image_id), "%s",
-                 fake_capture_result == AICAM_OK ? fake_next_id : "");
+                 (fake_capture_result == AICAM_OK || fake_capture_fill_id_on_fail)
+                     ? fake_next_id : "");
     }
     return fake_capture_result;
 }
@@ -95,6 +97,7 @@ static void reset_all(void)
     docsnap_service_deinit();
     harness_pending = 0; harness_wait_calls = 0;
     fake_capture_calls = 0; fake_next_id[0]=0; fake_capture_result = AICAM_OK;
+    fake_capture_fill_id_on_fail = 0;
     fake_blink_calls = 0; fake_last_duty = 0; fake_blink_fail = 0;
     fake_light_restore_calls = 0; fake_set_config_calls = 0; fake_set_brightness_calls = 0;
     memset(&fake_light_cfg, 0, sizeof(fake_light_cfg));
@@ -436,6 +439,58 @@ void test_ack_stop_start_residual(void)
  * capture, so more than DOCSNAP_MAX_INFLIGHT placements must never wedge the
  * table (the 11-24 field bug: 4 un-acked photos blocked every new capture
  * forever). */
+void test_upload_failure_semantics(void)
+{
+    /* App 352 (A review): capture succeeded but upload failed ->
+     * photo kept (coordinator PENDING), latch OPENS (no duplicate capture
+     * for the same placement), NO blink (failed send never reports success). */
+    printf("T15 upload failure: keep photo, latch open, no blink\n");
+    reset_all();
+    fake_capture_result = AICAM_ERROR;
+    fake_capture_fill_id_on_fail = 1;
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_off_1");
+
+    feed_present();                              /* placement during outage */
+    CHECK(fake_capture_calls == 1);
+    CHECK(fake_blink_calls == 0);                /* no blink on failed upload */
+    /* paper stays: latch is open -> NO duplicate captures */
+    feed_present(); feed_present(); feed_present();
+    CHECK(fake_capture_calls == 1);
+    CHECK(fake_blink_calls == 0);
+    /* removal -> re-arm -> next placement captures again (still no blink) */
+    feed_absent(); feed_absent(); feed_absent();
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_off_2");
+    feed_present();
+    CHECK(fake_capture_calls == 2);
+    CHECK(fake_blink_calls == 0);
+
+    /* link returns: same flow now blinks */
+    fake_capture_result = AICAM_OK;
+    feed_absent(); feed_absent(); feed_absent();
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_on_1");
+    feed_present();
+    CHECK(fake_capture_calls == 3);
+    CHECK(fake_blink_calls == 1);                /* exactly the successful round */
+}
+
+void test_camera_failure_still_retries(void)
+{
+    /* App 352: empty response id = nothing captured -> latch must NOT open,
+     * the next detection retries (this is the pre-352 retry contract). */
+    printf("T16 camera failure: no latch, retry on next detection\n");
+    reset_all();
+    fake_capture_result = AICAM_ERROR;
+    fake_capture_fill_id_on_fail = 0;            /* no photo produced */
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_never");
+
+    feed_present();
+    CHECK(fake_capture_calls == 1);
+    CHECK(fake_blink_calls == 0);
+    feed_present();
+    CHECK(fake_capture_calls == 2);              /* retried - latch not opened */
+    CHECK(fake_blink_calls == 0);
+}
+
 void test_slot_never_jams(void)
 {
     printf("T14 slot reuse: 6 placements, no jam (regression)\n");
@@ -468,6 +523,8 @@ int main(void)
     test_degraded_upload_gate();
     test_restart_seeding();
     test_slot_never_jams();
+    test_upload_failure_semantics();
+    test_camera_failure_still_retries();
 
     test_normal_flow();
     test_capture_failure();
