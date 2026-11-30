@@ -137,6 +137,7 @@ typedef struct {
     // MQTT connection task
     osThreadId_t connect_task_handle;
     aicam_bool_t connect_task_running;
+    aicam_bool_t connect_task_exit_ack; /* task sets this right before osThreadExit */
 } mqtt_service_context_t;
 
 static mqtt_service_context_t g_mqtt_service = {0};
@@ -1333,6 +1334,7 @@ aicam_result_t mqtt_service_start(void)
             return AICAM_ERROR_NO_MEMORY;
         }
         g_mqtt_service.connect_task_running = AICAM_TRUE;
+        g_mqtt_service.connect_task_exit_ack = AICAM_FALSE;
         LOG_SVC_INFO("MQTT connection task created");
     }
 
@@ -4229,8 +4231,9 @@ static void mqtt_connect_task(void *argument)
     
     int retry_count = 5;
     while (g_mqtt_service.connect_task_running && g_mqtt_service.running && retry_count > 0) {
-        // Wait for STA to be ready (with timeout to allow periodic check)
-        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, osWaitForever);
+        // Wait for STA to be ready (bounded timeout so a stop request is
+        // observed promptly; osWaitForever here could park past a stop).
+        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, 1000);
         
         if (result == AICAM_OK) {
             // STA is connected, check if MQTT should connect
@@ -4257,6 +4260,7 @@ static void mqtt_connect_task(void *argument)
     }
     
     LOG_SVC_INFO("MQTT connection task exiting");
+    g_mqtt_service.connect_task_exit_ack = AICAM_TRUE;
     osThreadExit();
 }
 
