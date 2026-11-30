@@ -51,6 +51,10 @@ static void qreset(uint64_t now, uint64_t adv)
     qn = 0; pops = 0;
 }
 
+/* requeue hook for the keep-variant tests (App 353) */
+static int rq_log[8], rq_n;
+static int frequeue(int mid, void *ctx) { (void)ctx; rq_log[rq_n++ & 7] = mid; return 1; }
+
 int main(void)
 {
     printf("T17a exact puback matches immediately\n");
@@ -93,6 +97,31 @@ int main(void)
         CHECK(puback_match_wait(-3, 1000, fnow, fpop, NULL) == 0);
         CHECK(puback_match_wait(5, 1000, NULL, fpop, NULL) == 0);
         CHECK(puback_match_wait(5, 1000, fnow, NULL, NULL) == 0);
+    }
+
+    /* --- keep variants (App 353: mismatches requeued, not dropped) --- */
+    printf("T17f keep: mismatched id is handed back, own id still confirms\n");
+    {
+        qreset(1000, 0); rq_n = 0;
+        q[0] = 7; q[1] = 42; qn = 2;
+        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, NULL) == 1);
+        CHECK(rq_n == 1 && rq_log[0] == 7);      /* 7 requeued for its owner */
+    }
+
+    printf("T17g keep: requeue-then-repop scenario, multiple mismatches all kept\n");
+    {
+        qreset(1000, 0); rq_n = 0;
+        q[0] = 3; q[1] = 4; q[2] = 42; qn = 3;
+        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, NULL) == 1);
+        CHECK(rq_n == 2 && rq_log[0] == 3 && rq_log[1] == 4);
+    }
+
+    printf("T17h keep: timeout still returns 0 even with requeue hook\n");
+    {
+        qreset(1000, 0); rq_n = 0;
+        q[0] = 9; qn = 1;
+        CHECK(puback_match_keep(42, 1000, fnow, fpop, frequeue, NULL) == 0);
+        CHECK(rq_n == 1 && rq_log[0] == 9);      /* 9 was kept before the timeout */
     }
 
     printf(failures ? "RESULT: FAIL (%d)\n" : "RESULT: ALL PASS\n", failures);
