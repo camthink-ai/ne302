@@ -124,26 +124,27 @@ void test_normal_flow(void)
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_1");
     feed_present();                                  /* single detection fires */
     CHECK(fake_capture_calls == 1);
-    /* repeated detections while paper stays: no more captures */
+    CHECK(fake_blink_calls == 1);                    /* blink on send (Harry 11-24) */
+    /* repeated detections while paper stays: no more captures/blinks */
     feed_present(); feed_present();
     CHECK(fake_capture_calls == 1);
-    CHECK(fake_blink_calls == 0);                    /* no ack -> no blink */
-    /* ack with correct id */
+    CHECK(fake_blink_calls == 1);
+    /* ack changes nothing under blink-on-send */
     feed_ack(fake_next_id);
     CHECK(fake_blink_calls == 1);
     CHECK(fake_set_config_calls == 0);               /* NO persistent write (A fix 3) */
     CHECK(fake_set_brightness_calls >= 2);           /* duty + restore */
     CHECK(fake_last_duty == 70);                     /* runtime brightness restored */
-    /* paper stays: still no re-capture after confirmation */
+    /* paper stays: still no re-capture */
     feed_present();
     CHECK(fake_capture_calls == 1);
     /* removal x3 -> re-arm */
     feed_absent(); feed_absent(); feed_absent();
-    /* new placement -> new capture, new id */
+    /* new placement -> new capture, new blink */
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_2");
     feed_present();
     CHECK(fake_capture_calls == 2);
-    CHECK(fake_blink_calls == 1);
+    CHECK(fake_blink_calls == 2);
 }
 
 void test_capture_failure(void)
@@ -159,6 +160,7 @@ void test_capture_failure(void)
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_10");
     feed_present();
     CHECK(fake_capture_calls == 2);
+    CHECK(fake_blink_calls == 1);                    /* blink at capture, no ack */
     feed_ack(fake_next_id);
     CHECK(fake_blink_calls == 1);
 }
@@ -171,19 +173,17 @@ void test_ack_rejections(void)
     feed_present();
     static char idbuf[80];
     snprintf(idbuf, sizeof(idbuf), "%s", fake_next_id);
-    /* id-less ack rejected */
+    CHECK(fake_blink_calls == 1);                    /* blink happened at capture */
+    /* under blink-on-send acks never change the blink count; the ack rules
+     * still exercise the reject paths (unknown/id-less/dup) */
     feed_ack(NULL);
-    CHECK(fake_blink_calls == 0);
-    /* unknown id rejected */
+    CHECK(fake_blink_calls == 1);
     feed_ack("cam01_unknown");
-    CHECK(fake_blink_calls == 0);
-    /* correct id -> exactly one blink */
+    CHECK(fake_blink_calls == 1);
     feed_ack(idbuf);
     CHECK(fake_blink_calls == 1);
-    /* duplicate ack for same id -> no second blink */
     feed_ack(idbuf);
     CHECK(fake_blink_calls == 1);
-    /* random id after confirm -> unknown, no blink */
     feed_ack("cam01_other");
     CHECK(fake_blink_calls == 1);
 }
@@ -197,21 +197,22 @@ void test_offline_removal_recovery(void)
     feed_present();
     static char id1[80];
     snprintf(id1, sizeof(id1), "%s", fake_next_id);
-    /* paper removed while pending: re-arm but photo stays tracked */
+    CHECK(fake_blink_calls == 1);                    /* blink on send */
+    /* paper removed while pending: re-arm; photo 1 already consumed */
     feed_absent(); feed_absent(); feed_absent();
-    CHECK(fake_blink_calls == 0);                    /* no success signal */
+    CHECK(fake_blink_calls == 1);
     /* placement 2 while ack for photo 1 still not arrived */
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_2");
     feed_present();
     CHECK(fake_capture_calls == 2);
     static char id2[80];
     snprintf(id2, sizeof(id2), "%s", fake_next_id);
-    /* acks arrive out of order */
+    CHECK(fake_blink_calls == 2);                    /* blink on send */
+    /* acks arrive out of order: none of them blink any more */
     feed_ack(id2);
-    CHECK(fake_blink_calls == 1);                    /* photo 2 confirmed */
+    CHECK(fake_blink_calls == 2);
     feed_ack(id1);
-    CHECK(fake_blink_calls == 2);                    /* photo 1 confirmed independently */
-    /* both consumed: further acks no-op */
+    CHECK(fake_blink_calls == 2);
     feed_ack(id1); feed_ack(id2);
     CHECK(fake_blink_calls == 2);
 }
@@ -228,8 +229,9 @@ void test_consecutive_acks_and_no_persist(void)
     feed_absent(); feed_absent(); feed_absent();   /* re-arm between */
     feed_present();
     CHECK(fake_capture_calls == 2);
+    CHECK(fake_blink_calls == 2);                    /* blink per capture */
     /* push BOTH acks back-to-back before the worker drains: neither may be
-     * overwritten (A fix 1) */
+     * overwritten (A fix 1); acks do not blink under blink-on-send */
     docsnap_service_notify_ack("cam01_100_001");
     docsnap_service_notify_ack("cam01_100_002");
     step();   /* worker drains ack 1 (handle_ack drains one per flag, re-sets flag) */
@@ -255,13 +257,12 @@ void test_empty_id_capture_rejected(void)
     fake_next_id[0] = '\0';
     feed_present();
     CHECK(fake_capture_calls == 1);
-    /* ack anything -> must NOT blink (nothing tracked) */
-    feed_ack("cam01_whatever");
-    CHECK(fake_blink_calls == 0);
+    CHECK(fake_blink_calls == 0);                    /* failure path: no blink */
     /* latch not opened: next valid detection retries */
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_101_001");
     feed_present();
     CHECK(fake_capture_calls == 2);
+    CHECK(fake_blink_calls == 1);                    /* blink at capture */
     feed_ack("cam01_101_001");
     CHECK(fake_blink_calls == 1);
 }
@@ -303,17 +304,18 @@ void test_restart_seeding(void)
     snprintf(fake_pending[1].image_id, sizeof(fake_pending[1].image_id), "cam01_200_002");
     CHECK(docsnap_service_init(NULL) == AICAM_OK);
     CHECK(docsnap_service_start() == AICAM_OK);
-    /* seeded ai_doc ack blinks; pir photo ack does not */
+    /* seeded photos are consumed at seed (blink-on-send): acks never blink */
     feed_ack("cam01_200_001");
-    CHECK(fake_blink_calls == 1);
+    CHECK(fake_blink_calls == 0);
     feed_ack("cam01_200_002");
-    CHECK(fake_blink_calls == 1);
-    /* new placement still works alongside seeded photo */
+    CHECK(fake_blink_calls == 0);
+    /* new placement works alongside seeded photos (slots were consumed) */
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_201_001");
     feed_present();
     CHECK(fake_capture_calls == 1);
+    CHECK(fake_blink_calls == 1);                    /* blink on send */
     feed_ack("cam01_201_001");
-    CHECK(fake_blink_calls == 2);
+    CHECK(fake_blink_calls == 1);
 }
 
 
@@ -327,12 +329,13 @@ void test_ack_dedupe_and_depth(void)
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_300_002");
     feed_present();
     CHECK(fake_capture_calls == 2);
+    CHECK(fake_blink_calls == 2);                    /* blink per capture */
     /* burst: dup of pending id + two distinct ids, all before worker runs */
     docsnap_service_notify_ack("cam01_300_001");
     docsnap_service_notify_ack("cam01_300_001");   /* duplicate collapses */
     docsnap_service_notify_ack("cam01_300_002");
     step(); step();
-    CHECK(fake_blink_calls == 2);                  /* dedupe: no loss, no double */
+    CHECK(fake_blink_calls == 2);                  /* acks never blink */
     /* depth: several acks (dup+unknown mix) queued while worker idle */
     docsnap_service_notify_ack("cam01_300_001");
     docsnap_service_notify_ack("cam01_300_002");
@@ -364,11 +367,17 @@ void test_seed_filter_before_cap(void)
     }
     CHECK(docsnap_service_init(NULL) == AICAM_OK);
     CHECK(docsnap_service_start() == AICAM_OK);
-    /* all 4 docsnap photos recovered despite 5 newer pir photos */
-    feed_ack("cam01_500_001"); CHECK(fake_blink_calls == 1);
-    feed_ack("cam01_500_002"); CHECK(fake_blink_calls == 2);
-    feed_ack("cam01_500_003"); CHECK(fake_blink_calls == 3);
-    feed_ack("cam01_500_004"); CHECK(fake_blink_calls == 4);
+    /* seeded photos are consumed at seed: acks never blink (blink-on-send) */
+    feed_ack("cam01_500_001"); CHECK(fake_blink_calls == 0);
+    feed_ack("cam01_500_002"); CHECK(fake_blink_calls == 0);
+    feed_ack("cam01_500_003"); CHECK(fake_blink_calls == 0);
+    feed_ack("cam01_500_004"); CHECK(fake_blink_calls == 0);
+    /* the recovery filter still matters: 4 consumed seeded slots leave room -
+     * a new placement captures + blinks normally */
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_500_100");
+    feed_present();
+    CHECK(fake_capture_calls == 1);
+    CHECK(fake_blink_calls == 1);
 }
 
 void test_ack_priority_on_full_queue(void)
@@ -377,15 +386,16 @@ void test_ack_priority_on_full_queue(void)
     reset_all();
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_600_001");
     feed_present();                       /* one tracked photo in flight */
+    CHECK(fake_blink_calls == 1);         /* blink on send */
     /* stuff the mailbox with 8 untracked acks (worker idle) */
     for (int i = 0; i < 8; i++) {
         char id[80];
         snprintf(id, sizeof(id), "cam01_noise_%d", i);
         docsnap_service_notify_ack(id);
     }
-    /* now the VALID ack arrives - must not be dropped */
+    /* now the VALID ack arrives - must not be dropped (dedupe path) */
     docsnap_service_notify_ack("cam01_600_001");
-    step();   /* drains all: noise rejected, valid blinks */
+    step();   /* drains all: noise rejected, valid consumed - none blink */
     CHECK(fake_blink_calls == 1);
 }
 
@@ -404,7 +414,7 @@ void test_ack_init_window_true(void)
     docsnap_service_notify_ack("cam01_800_001");
     CHECK(docsnap_service_start() == AICAM_OK);      /* must re-signal ACK flag */
     step();
-    CHECK(fake_blink_calls == 1);                    /* queued ack processed */
+    CHECK(fake_blink_calls == 0);                    /* ack processed, no blink (send already blinked) */
 }
 
 void test_ack_stop_start_residual(void)
@@ -412,13 +422,36 @@ void test_ack_stop_start_residual(void)
     printf("T13b stop->start residual ack\n");
     reset_all();
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_700_001");
-    feed_present();                       /* fires capture; PLACED */
+    feed_present();                       /* fires capture; PLACED; blinked */
+    CHECK(fake_blink_calls == 1);
     docsnap_service_stop();               /* worker exits; photos+mailbox kept */
     docsnap_service_init(NULL);           /* early-return: state preserved */
     docsnap_service_notify_ack("cam01_700_001");   /* queued (gate = initialized) */
     CHECK(docsnap_service_start() == AICAM_OK);    /* must re-signal ACK flag */
     step();
-    CHECK(fake_blink_calls == 1);
+    CHECK(fake_blink_calls == 1);         /* ack processed, no re-blink */
+}
+
+/* T14 (Harry 2026-11-24): jam regression.  Blink-on-send consumes the slot at
+ * capture, so more than DOCSNAP_MAX_INFLIGHT placements must never wedge the
+ * table (the 11-24 field bug: 4 un-acked photos blocked every new capture
+ * forever). */
+void test_slot_never_jams(void)
+{
+    printf("T14 slot reuse: 6 placements, no jam (regression)\n");
+    reset_all();
+    int captures = 0, blinks = 0;
+    for (int i = 0; i < 6; i++) {
+        snprintf(fake_next_id, sizeof(fake_next_id), "cam01_jam_%d", i);
+        feed_present();                   /* placement: fires + blinks */
+        captures++;
+        blinks++;
+        CHECK(fake_capture_calls == captures);
+        CHECK(fake_blink_calls == blinks);
+        feed_absent(); feed_absent(); feed_absent();   /* removal -> re-arm */
+    }
+    CHECK(fake_capture_calls == 6);
+    CHECK(fake_blink_calls == 6);         /* with the old semantics this stuck at 4 */
 }
 
 int main(void)
@@ -434,6 +467,7 @@ int main(void)
     test_empty_id_capture_rejected();
     test_degraded_upload_gate();
     test_restart_seeding();
+    test_slot_never_jams();
 
     test_normal_flow();
     test_capture_failure();

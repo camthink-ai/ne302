@@ -303,11 +303,18 @@ static void docsnap_fire_capture(void)
     }
     strncpy(slot->image_id, resp.image_id, sizeof(slot->image_id) - 1);
     slot->image_id[sizeof(slot->image_id) - 1] = '\0';
-    slot->consumed = AICAM_FALSE;
+    /* Harry 2026-11-24: blink on send.  The capture request is fast-fail, so
+     * OK here means MQTT was up and the publish path ran - the photo has left
+     * the device.  The slot is therefore consumed immediately: with blink-on-
+     * send there is nothing left to wait for, and an ack that arrives late
+     * still dedupes (logged as duplicate).  This also removes the old jam:
+     * with acks never arriving, 4 un-consumed slots used to block every new
+     * capture forever ("inflight table full"). */
+    slot->consumed = AICAM_TRUE;
     g_docsnap.state = DOCSNAP_ST_PLACED;   /* latch: one capture per placement */
     g_docsnap.abs_count = 0;
-    LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %llu ms)",
-                 slot->image_id, (unsigned long long)resp.duration_ms);
+    LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %lu ms)",
+                 slot->image_id, (unsigned long)resp.duration_ms);
     docsnap_soft_blink();
 }
 
@@ -459,13 +466,17 @@ static void docsnap_seed_from_coordinator(void)
             }
             strncpy(slot->image_id, recs[i].image_id, sizeof(slot->image_id) - 1);
             slot->image_id[sizeof(slot->image_id) - 1] = '\0';
-            slot->consumed = AICAM_FALSE;
+            /* blink-on-send: a pre-reboot photo already blinked when it was
+             * published (or will never blink - the coordinator retries it
+             * without docsnap involvement).  Seed consumed so old photos can
+             * never jam the table; acks only dedupe. */
+            slot->consumed = AICAM_TRUE;
             seeded++;
         }
     }
     if (seeded > 0) {
-        LOG_SVC_INFO("docsnap: seeded %d unconfirmed photo(s) from upload "
-                     "coordinator (acks will still blink)", seeded);
+        LOG_SVC_INFO("docsnap: seeded %d pre-reboot photo id(s) for ack dedupe "
+                     "(consumed: slots stay free)", seeded);
     }
 }
 
