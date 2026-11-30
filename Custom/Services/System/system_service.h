@@ -666,15 +666,17 @@ typedef struct {
     uint64_t duration_ms;
     char image_id[80];   ///< generated image id (docsnap ack matching; empty on failure)
     /**
-     * App 354 (A review P0-02): the REAL upload outcome of the coordinator
-     * chain, UCC_OUTCOME_CONFIRMED / UCC_OUTCOME_PENDING / UCC_OUTCOME_LOST
-     * (upload_coordinator.h).  Callers (docsnap) switch on THIS field to
-     * decide blink / latch instead of inferring from
+     * App 355 (A final product ruling): the upload outcome of the
+     * coordinator chain, UCC_OUTCOME_PUBLISHED / UCC_OUTCOME_PENDING /
+     * UCC_OUTCOME_LOST (upload_coordinator.h).  Callers (docsnap) switch on
+     * THIS field to decide blink / latch instead of inferring from
      * (image_id != empty) + (result == AICAM_OK):
      *   LOST      = nothing captured, or the photo was neither persisted
-     *               nor delivered -> nothing survived this round;
-     *   PENDING   = photo persisted, upload unconfirmed (kept for retransmit);
-     *   CONFIRMED = photo published and its own message id puback-matched.
+     *               nor published -> nothing survived this round;
+     *   PENDING   = photo persisted, publish failed/unconfirmed (the
+     *               coordinator retransmits; docsnap must not blink);
+     *   PUBLISHED = THIS photo's MQTT publish call returned success
+     *               (blink trigger - no PUBACK wait involved).
      */
     int upload_outcome;
 } system_capture_response_t;

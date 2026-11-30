@@ -65,21 +65,27 @@ service_state_t upload_coordinator_get_state(void);
  *        delivered. For other modes it returns immediately after
  *        persisting.
  */
-/* App 353 (A review): three-state outcome for the docsnap blink/latch
- * semantics.  docsnap maps these to: LOST -> no latch, no blink (nothing to
- * keep); PENDING -> latch, no blink (photo persisted, coordinator will
- * retransmit); CONFIRMED -> latch + blink (this photo's PUBACK matched).
- * App 354 (A review P0-01/P0-02): EVERY enqueue exit maps @p outcome -
- * including the four direct-publish fast paths (storage NONE, storage-full
- * STOP, count-cap fallbacks), where nothing is persisted so a failed direct
- * publish is LOST.  The outcome travels verbatim in
- * system_capture_response_t.upload_outcome for docsnap to switch on.
- * Boundary (A constraint): per-message PUBACK matching applies to
- * SINGLE-image publishes; the chunked path keeps the legacy PUBLISHED-event
- * wait (unchanged scope). */
-#define UCC_OUTCOME_LOST       (-1)  /* not persisted and not delivered */
-#define UCC_OUTCOME_PENDING     0   /* persisted, upload unconfirmed */
-#define UCC_OUTCOME_CONFIRMED   1   /* current photo upload confirmed */
+/* App 355 (A final product ruling): three-state outcome for the docsnap
+ * blink/latch semantics.  The blink trigger is "the MQTT publish API
+ * returned success for THIS photo" - NOT the broker PUBACK (which the
+ * coordinator alone uses for its SENT bookkeeping and retransmit):
+ *   PUBLISHED -> photo persisted (or in-RAM direct) AND its publish call
+ *               succeeded -> docsnap latches the placement and blinks once;
+ *   PENDING   -> photo persisted but the publish failed / is unconfirmed
+ *               -> docsnap latches (no duplicate captures), does NOT blink;
+ *               the existing coordinator retransmit delivers it later;
+ *   LOST      -> neither persisted nor published -> docsnap does NOT latch;
+ *               the next valid detection retries.
+ * Every enqueue exit maps @p outcome, including the four direct-publish
+ * fast paths (storage NONE, storage-full STOP, count-cap fallbacks) where
+ * nothing is persisted, so a failed direct publish is LOST.  The outcome
+ * travels verbatim in system_capture_response_t.upload_outcome.
+ * The reliable transport (persist / PUBACK confirm / retransmit) is the
+ * coordinator's own business and is unchanged from the production-verified
+ * 350 behavior. */
+#define UCC_OUTCOME_LOST       (-1)  /* not persisted and not published */
+#define UCC_OUTCOME_PENDING     0   /* persisted, publish failed/unconfirmed */
+#define UCC_OUTCOME_PUBLISHED   1   /* THIS photo's publish call succeeded */
 
 aicam_result_t upload_coordinator_enqueue_capture(
     const uint8_t *jpeg_buffer,
@@ -121,6 +127,14 @@ aicam_bool_t upload_coordinator_needs_network(void);
 
 /** Wake the worker to try draining pending uploads now (non-blocking). */
 aicam_result_t upload_coordinator_kick(void);
+
+/**
+ * @brief Run ONE synchronous flush pass over the pending backlog (App 355).
+ *        The background task normally drives flushing; this public entry
+ *        lets host regression tests and diagnostics exercise the REAL
+ *        do_flush_pass() call chain.  Bounded by the pass deadline.
+ */
+void upload_coordinator_flush_once(void);
 
 /** Block until the worker finishes its current pass or timeout expires. */
 aicam_result_t upload_coordinator_drain(uint32_t timeout_ms);

@@ -310,20 +310,20 @@ static void docsnap_fire_capture(void)
         return;
     }
 
-    /* App 354 (A review P0-02): docsnap consumes the REAL three-state
-     * outcome - no more inferring upload status from
-     * (image_id != empty) + (return == AICAM_OK).  Outcome table (A review):
-     *   LOST      -> photo did not survive: latch NOT opened, no blink,
-     *                the next valid detection retries (same as no photo);
-     *   PENDING   -> photo persisted but unconfirmed: latch opens (the same
-     *                placement is never re-captured), NO blink, the
-     *                coordinator retransmits without docsnap;
-     *   CONFIRMED -> published and this photo's own message id puback-
-     *                matched: latch opens, blink once (blink-on-send,
-     *                Harry 2026-11-24). */
+    /* App 355 (A final product ruling): docsnap consumes the three-state
+     * outcome; the blink trigger is "the MQTT publish API returned success
+     * for THIS photo" - never the broker PUBACK (that belongs to the
+     * coordinator's retransmit bookkeeping), and no ACK is needed for the
+     * latch (blink-on-send, Harry 2026-11-24):
+     *   LOST      -> nothing survived this round: latch NOT opened, no
+     *                blink, the next valid detection retries;
+     *   PENDING   -> photo persisted but publish failed/unconfirmed: latch
+     *                opens (the same placement is never re-captured), NO
+     *                blink, the coordinator retransmits without docsnap;
+     *   PUBLISHED -> publish call succeeded: latch opens, blink ONCE. */
     switch (resp.upload_outcome) {
     case UCC_OUTCOME_PENDING:
-    case UCC_OUTCOME_CONFIRMED: {
+    case UCC_OUTCOME_PUBLISHED: {
         strncpy(slot->image_id, resp.image_id, sizeof(slot->image_id) - 1);
         slot->image_id[sizeof(slot->image_id) - 1] = '\0';
         /* Blink-on-send (Harry 2026-11-24): a successfully published photo
@@ -334,7 +334,7 @@ static void docsnap_fire_capture(void)
         slot->consumed = AICAM_TRUE;
         g_docsnap.state = DOCSNAP_ST_PLACED; /* latch: one capture per placement */
         g_docsnap.abs_count = 0;
-        if (resp.upload_outcome == UCC_OUTCOME_CONFIRMED) {
+        if (resp.upload_outcome == UCC_OUTCOME_PUBLISHED) {
             LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %lu ms)",
                          slot->image_id, (unsigned long)resp.duration_ms);
             docsnap_soft_blink();

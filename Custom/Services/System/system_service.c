@@ -20,7 +20,6 @@ extern char g_system_last_capture_image_id[80];
 #endif
 #include "ms_bridging.h"
 #include "mqtt_service.h"
-#include "puback_match.h"
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
@@ -104,31 +103,7 @@ static volatile aicam_bool_t g_capture_in_progress = AICAM_FALSE;
 static int g_system_last_capture_outcome = UCC_OUTCOME_LOST;
 static volatile aicam_bool_t g_fast_fail_mqtt_policy = AICAM_FALSE;
 
-/* puback_match callbacks (App 352): pop acked message ids from the MQTT
- * service queue; the caller-specific context is unused. */
-static uint64_t sys_now_uptime_ms(void)
-{
-    return rtc_get_uptime_ms();
-}
 
-static int sys_pop_acked_msg_id(int *mid, uint32_t wait_ms, void *ctx)
-{
-    (void)ctx;
-    return mqtt_service_get_acked_msg_id(mid, wait_ms) == AICAM_OK;
-}
-
-static int sys_requeue_acked_msg_id(int mid, void *ctx)
-{
-    (void)ctx;
-    return mqtt_service_requeue_acked_msg_id(mid) == AICAM_OK;
-}
-
-/* App 354 (P0-03): cooperative backoff between mismatch rescans. */
-static void sys_rescan_backoff_ms(uint32_t ms, void *ctx)
-{
-    (void)ctx;
-    osDelay(ms);
-}
 static const system_capture_request_t g_capture_defaults = {
     .enable_ai = AICAM_TRUE,
     .chunk_size = 0,
@@ -3999,9 +3974,11 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                           (int)coord_ret);
             g_system_last_capture_image_id[0] = '\0';
         }
-        /* App 354 (P0-02): hand the coordinator's three-state result to the
-         * caller verbatim - docsnap switches on it (blink / no-blink /
-         * retry) instead of inferring from (id, return value). */
+        /* App 355: hand the coordinator's three-state result to the caller
+         * verbatim - docsnap switches on it (blink / no-blink / retry)
+         * instead of inferring from (id, return value).  PUBLISHED means
+         * the publish API returned success (blink trigger); the PUBACK is
+         * the coordinator's own bookkeeping and never gates the blink. */
         g_system_last_capture_outcome = coord_outcome;
 
         /* Free inference JPEG (owned by quick_snapshot/jpegc - use camera free) */
@@ -4250,7 +4227,6 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     aicam_result_t upload_result = AICAM_ERROR;
     aicam_bool_t mqtt_uploaded = AICAM_FALSE;
     aicam_bool_t webhook_succeeded = AICAM_FALSE;
-    int published_msg_id = -1;   /* msg id of THIS photo's publish (chunked path: -1, chunk count is not an id) */
     aicam_bool_t mqtt_available = mqtt_service_is_running();
     aicam_bool_t metadata_only = (mqtt_service_get_report_content() == MQTT_REPORT_CONTENT_METADATA_ONLY);
 
@@ -4307,7 +4283,6 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                             mqtt_result, (unsigned long)upload_duration);
                 upload_result = AICAM_OK;
                 mqtt_uploaded = AICAM_TRUE;
-                published_msg_id = mqtt_result;
             } else {
                 LOG_SVC_ERROR("[TIMING] Metadata-only report publish failed: %d (upload duration: %lu ms)",
                              mqtt_result, (unsigned long)upload_duration);
@@ -4331,7 +4306,6 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                             mqtt_result, (unsigned long)upload_duration);
                 upload_result = AICAM_OK;
                 mqtt_uploaded = AICAM_TRUE;
-                published_msg_id = mqtt_result;
             } else {
                 LOG_SVC_ERROR("[TIMING] Image upload failed: %d (upload duration: %lu ms)", 
                              mqtt_result, (unsigned long)upload_duration);
@@ -4467,29 +4441,13 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         }
         LOG_SVC_DEBUG("[TIMING] PUBACK timeout: %u ms (based on %u bytes)", puback_timeout, published_size);
 
-        /* App 352 (A review): the confirmation must be the PUBACK of THIS
-         * photo's message id.  A stale puback of an older publish must never
-         * mark the current photo sent.  The chunked path returns a chunk
-         * count rather than an id, so it keeps the legacy event wait until
-         * the chunked publisher exposes per-chunk ids (>1MB captures only;
-         * delivery spec 720p never hits it). */
-        int confirm_ok;
-        if (published_msg_id > 0) {
-            confirm_ok = puback_match_keep(published_msg_id, puback_timeout,
-                                           sys_now_uptime_ms,
-                                           sys_pop_acked_msg_id,
-                                           sys_requeue_acked_msg_id,
-                                           sys_rescan_backoff_ms, NULL);
-            if (!confirm_ok) {
-                LOG_SVC_ERROR("[TIMING] Step 6 FAILED: no PUBACK for msg_id=%d within %u ms",
-                              published_msg_id, puback_timeout);
-            }
-        } else {
-            confirm_ok =
-                (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
-            if (!confirm_ok) {
-                LOG_SVC_ERROR("[TIMING] Step 6 FAILED: Wait for published event failed");
-            }
+        /* App 355: back to the plain PUBLISHED-event wait (350 behavior).
+         * The blink never depended on this path and the coordinator owns
+         * per-record confirmation for the docsnap chain. */
+        int confirm_ok =
+            (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
+        if (!confirm_ok) {
+            LOG_SVC_ERROR("[TIMING] Step 6 FAILED: Wait for published event failed");
         }
         if (!confirm_ok){
             if (!webhook_succeeded) {
