@@ -11,7 +11,7 @@ Target: `camthink-ai/ne302` `main` ← head: `harryhua-ai:feat/ne302-docsnap-neo
 ## Summary
 
 Adds the Docsnap product flow on NE302: the on-device DocPresence detector
-(FP32, deployed model slot) triggers a full-resolution capture when a paper
+(FP32, deployed model slot) triggers a 1280x720 capture when a paper
 document or shipping label appears; the JPEG is uploaded over the existing
 MQTT report pipeline; the fill-light blinks once per **successfully
 published** photo (product decision, Harry 2026-11-24: blink on send, do not
@@ -90,6 +90,18 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
 
 ## Known limitations
 
+- **Legacy-ack misconfirmation (inherited from the pre-existing
+  confirm mechanism, observed once during on-device acceptance)**: the
+  record confirm accepts any PUBLISHED event within the confirm window,
+  so an event belonging to an older publish can mark a record SENT
+  early. PUBACK is NOT a condition for blinking and this does not affect
+  the blink semantics; reliability of the transport is not claimed to be
+  fully verified, and the acceptance should not be read as "zero lost
+  photos". Kept at 350 parity per the final product ruling.
+- **Confirmation-window delay**: the normal persisted path still waits
+  synchronously up to 300 ms (the confirm window) before the blink
+  executes; direct-publish paths keep their original longer waits
+  (declared delivery limitation, not scheduled for rework).
 - Capture resolution is the live pipe1 value (**1280×720**) — accepted as
   the official delivery spec (Harry 2026-11-30); the 4MP (2688×1520) path
   is deferred to a separate follow-up item.
@@ -100,19 +112,29 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
 - Detection model is placement-sensitive (chaotic decision surface);
   deployment baseline 4/6, 4/10 @ 0.30.
 
-## Deployment
+## Deployment and on-device acceptance
 
 SWD dual-slot flashing (APP1=0x70100000, APP2=0x70500000) with OTA-table
 erase for self-heal rebuild; `docsnap/ACCEPTANCE.md` §0 runbook. Host test
-suites (`docsnap/test_docsnap_host.c` T1–T16 incl. the T14 never-jam
-regression, `docsnap/test_puback_match_host.c` T17a–h,
-`docsnap/test_coord_outcome_host.c` T18–T23 over the real coordinator)
-pass.
+suites (`docsnap/test_docsnap_host.c` T1–T16b incl. the T14 never-jam
+regression, `docsnap/test_coord_outcome_host.c` T18–T28 over the real
+`upload_coordinator.c`) pass.
+
+App 4.3.1.355 was flashed to the reference device (dual slot + OTA-table
+self-heal, readback SHA identical to the built package on all three
+copies) and passed the final four-item on-device acceptance
+(`docsnap/ACCEPTANCE_355.md`): normal placement (capture → publish →
+one blink → upload SENT), publish success with a broker that never
+returns PUBACK (blink still fires — verified with a no-PUBACK test
+broker), network outage (photo kept PENDING without blink or duplicate
+capture, auto-retransmit after recovery), and repeated place/remove
+cycles without jam.
 
 **Version**: 4.3.1.355 (production `aac5422d` — blink restored to
 publish-success semantics, per-message-PUBACK machinery removed per the
-final product ruling; tests `151ec0ce`; branch tip `151ec0ce`).
+final product ruling; tests `151ec0ce`; docs `32523f7d`/`3ab7c2ba`;
+branch tip `3ab7c2ba`).
 
-**Deployment status**: the device fleet baseline runs 4.3.1.350 (six-day
-soak); 4.3.1.355 is built, host-tested and submitted as the code-final
-candidate — device flashing is a separate, individually authorized step.
+**Deployment status**: 4.3.1.355 is flashed, accepted on the reference
+device and frozen as the delivery candidate (report:
+`docsnap/ACCEPTANCE_355.md`).
