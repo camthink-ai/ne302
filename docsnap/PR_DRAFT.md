@@ -80,4 +80,8 @@ erase for self-heal rebuild; `docsnap/ACCEPTANCE.md` §0 runbook. Host test
 suite (`docsnap/test_docsnap_host.c`, 14 suites incl. the T14 never-jam
 regression) passes.
 
-**Version**: 4.3.1.351 (commit `7602388e`)
+**Version**: 4.3.1.351 (fix commit `7602388e`, branch tip `65222d0a`).
+
+**Deployment status**: the device fleet baseline runs 4.3.1.350 (six-day
+soak); 4.3.1.351 is built, host-tested and submitted as the code-final
+candidate — device flashing is a separate, individually authorized step.
