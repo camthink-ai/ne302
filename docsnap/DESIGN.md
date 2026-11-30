@@ -1,6 +1,6 @@
 # Docsnap 集成设计——NE302 文档触发拍照 → 发送成功柔闪 → NeoMind 上传
 
-日期：2026-11-30　**rev G（唯一权威说明；以代码为准。旧 rev A–F 相关段落作废）**
+日期：2026-11-30　**rev H（唯一权威说明；以代码为准。旧 rev A–G 相关段落作废）。rev H 变更：A 撤销"PUBACK 匹配"需求扩张——闪灯=publish 接口返回成功即闪（不等 PUBACK/ACK），可靠上传、防重复抓拍、闪灯三职责解耦；351-354 为该扩张引入的机制（puback_match、requeue/退避、ACK 归属管理）全部移除，恢复 350 已验证形态。**
 
 **产品语义变更（Harry 2026-11-24 拍板，本 rev 追记）**：灯光反馈 = **照片成功发送即闪一次，不等 NeoMind 回执**。原定义"闪 = NeoMind 确认收到"作废。变更动机：发送成功即对用户有效的即时反馈；NeoMind 回执依赖规则配置，且回执不到时旧语义会让在途槽永久占位（见 §2 卡死缺陷）。
 
@@ -17,7 +17,7 @@
 | 灯光 | 补光灯 TIM3 PWM | duty 20%（≥15% 起辉）×250ms；**恢复只走 set_brightness，零持久写** |
 | 检测信号 | ai_telemetry 回调（AI 节点唯一槽）头部 docsnap 通知 | document 类名门控；独立于 telemetry 开关 |
 
-## 2. 状态机（rev G：发即闪 + 槽位发布即回收）
+## 2. 状态机（rev H：publish 成功即闪 + 槽位发布即回收）
 
 ```
    ONE valid detection           photo_ack（仅回收+去重，不闪灯）
@@ -27,12 +27,17 @@
 ```
 
 - **触发**：单次有效正检出立即拍；重复检出由 placement 闩锁+拍照并发守卫防重。
-- **闩锁**：拍照成功**且 image_id 非空**才进 PLACED；失败/BUSY/空 id 不开闩，下次检出自动重试（实测：JPEG -5 失败路径=无闪灯、无卡死、下次检出重试）。
+- **闩锁与闪灯（rev H 三态）**：docsnap 直接消费 `capture_request` 响应的 `upload_outcome`
+  （UCC_OUTCOME_*，协调器逐字回传）——**PUBLISHED**（publish 接口返回成功）=开闩+槽 consumed+柔闪一次；
+  **PENDING**（照片已持久化但发布失败/未确认）=开闩+不闪（同一摆放绝不重拍），协调器补传；
+  **LOST**（未持久化且未发布）=不开闩+不闪+下次检出重试。**闪灯不等待 PUBACK、不依赖任何 ACK**——
+  前景确认窗口仅 300ms（UPLOAD_CONFIRM_QUICK_MS），PUBACK 慢/丢只影响协调器内部 SENT 记账与补传，
+  不可能延迟或抑制闪灯；协调器对记录的确认/补传机制保持 350 生产验证形态（分块路径维持事件等待）。
 - **槽位生命周期（349 修复）**：capture_request 为 fast-fail——返回 OK 即发布路径已走通，**槽位立即置 consumed**（不存在"等 ack 才释放"）。晚到 ack 只做去重（duplicate 日志）。**这消除了旧卡死缺陷**："ack 不到→4 槽占满→永久拒绝新抓拍，无超时机制"——该设计缺陷在旧语义下存在（348 及之前 consumed=FALSE），349 起结构性消除；"ack 超时"课题随之失去触发面，仅作历史记录。
 - **重启恢复**：协调器 `trigger_str()` 映射 `AI_DOC→"ai_doc"`；播种在 docsnap init 期执行（优先级 12：协调器 init 11 → docsnap init 12 → 协调器 start 11）；先筛选后限额（页 8、上限 32 条，只取 ai_doc）。**播种槽位同样置 consumed**（历史照片已闪过或永不闪——协调器重试不经过 docsnap），历史记录不可能再占位。SENT 不补闪——已知限制（如实）。
 - **已修复的固件缺陷链（347–350）**：见 §5。
 
-## 3. ACK 契约与 QoS（rev G：ack 角色弱化为回收+去重）
+## 3. ACK 契约与 QoS（rev H：ack 仅回收+去重；闪灯与 PUBACK 完全解耦）
 
 - `{"cmd":"photo_ack","image_id":"cam01_<unix>_<seq>"}` 于 `ne302/<mac>/down/control`；**image_id 必填**：无 id/未知 id/重复 id 一律拒绝（日志区分 duplicate 与 unknown）。
 - **id 跨重启唯一**：持久单调计数器 `mqtt_image_seq`——Hal NVS 原始返回码区分：键不存在（-ENOENT）=首次自举为 1；**读取故障（其他负值）=拒绝发 ID**；写失败=报错返回空 id。两种失败下抓拍均在入队前中止（闩锁不开），绝不以"成功"发出无法保证唯一的 ID。
@@ -56,7 +61,7 @@ duty 20%/250ms 单次；save→override→blink→settle 400ms→`set_brightness
 
 ## 6. 验收映射（A 七场景，rev G 口径）
 
-放入→拍一张（§2）；传输正常→NeoMind 收图可核对（PUBACK+落盘可见）；**发送成功→柔闪一次**（§4）；文档不动→不重拍（闩锁）；失败/断网→保留待重传不误报（协调器+无闪灯+补传不闪）；移走重放→新轮次（absent×3）；NeoMind 后续处理失败不影响已完成的传输（ack 仅回收+去重）。
+放入→拍一张（§2）；传输正常→NeoMind 收图可核对（PUBACK+落盘可见）；**publish 接口返回成功→柔闪一次（不等 PUBACK/ACK，355 rev H）**（§4）；文档不动→不重拍（闩锁）；失败/断网→保留待重传不误报（协调器+无闪灯+补传不闪）；移走重放→新轮次（absent×3）；NeoMind 后续处理失败不影响已完成的传输（ack 仅回收+去重）。
 
 ## 7. 如实声明
 

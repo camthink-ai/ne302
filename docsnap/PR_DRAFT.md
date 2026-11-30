@@ -38,23 +38,21 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   `data_report_qos` reads 0 — records cannot be marked SENT without a real
   PUBACK.
 - **Upload-failure semantics (three-state outcome)**: `enqueue_capture`
-  reports the real outcome through the coordinator chain — CONFIRMED
-  (published, own-id PUBACK matched), PENDING (persisted, upload
-  unconfirmed → kept and retransmitted, latch opens so the same placement
-  is never re-captured, LED does **not** blink), LOST (not persisted and
-  not delivered → nothing is reported, next detection retries). EVERY
-  enqueue exit maps the outcome, including the four direct-publish fast
-  paths (storage NONE, storage-full STOP, count-cap fallbacks). The
-  outcome travels verbatim in `system_capture_response_t.upload_outcome`
-  and docsnap switches on it directly — no inference from
-  (image id non-empty) + (return == AICAM_OK).
-- **Per-message PUBACK matching with unified ack ownership**: a photo is
-  confirmed sent only when the broker acks **its own** message id
-  (`puback_match` unit); mismatched pubacks are handed back to the shared
-  ack queue (`mqtt_service_requeue_acked_msg_id`) with a bounded rescan
-  backoff, so foreground capture and background flush alternate instead of
-  busy-looping on each other's ids, and no confirmation is ever dropped or
-  stolen (all queue consumers follow the same pop/keep-or-requeue rule).
+  reports the caller-facing outcome through the coordinator chain —
+  PUBLISHED (the photo's MQTT publish call returned success), PENDING
+  (persisted, publish failed/unconfirmed → kept and retransmitted, latch
+  opens so the same placement is never re-captured, LED does **not**
+  blink), LOST (not persisted and not published → nothing survives, next
+  detection retries). The outcome travels verbatim in
+  `system_capture_response_t.upload_outcome` and docsnap switches on it
+  directly.
+- **Blink on publish success (A final product ruling, rev H)**: the LED
+  blinks once when the current photo's MQTT publish API returns success —
+  no broker PUBACK wait, no NeoMind ACK wait, and never delayed behind a
+  confirmation window (foreground confirm is bounded at 300 ms; a slow or
+  lost PUBACK only affects the coordinator's internal SENT bookkeeping and
+  retransmit). Reliable upload, anti-duplicate-capture and blinking are
+  three decoupled responsibilities; background retransmits never blink.
 - **MQTT robustness (347–351 lineage)**: `ms_network_t` magic guard
   (mitigation for an out-of-bounds writer that corrupted slab-pool lock
   fields; *mitigation only — see limitations*), cooperative MQTT stop with
@@ -78,17 +76,15 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   reproduces the deployed package with only 464 differing bytes
   (build timestamps, packer signature consequences, 1 byte in an IRQ
   vector) — source↔artifact correspondence verified.
-- Host test suites (354): docsnap T1–T16b (upload-failure semantics,
-  camera-failure retry, lost-outcome latch), puback T17a–j (exact/stale/
-  timeout/invalid + keep variants with bounded rescan backoff and bounded
-  requeue retries), coordinator T18–T25 — the **real `upload_coordinator.c`**
-  is compiled and driven on the host (no mocked return values): confirmed
-  → OK/CONFIRMED with the record moved to SENT; unconfirmed → non-OK/
-  PENDING with the record kept for retransmit; persist+direct failure →
-  LOST; foreign and interleaved pubacks requeued and still poppable by
-  their owners (with backoff evidence); BATCH persists as PENDING; the
-  direct-publish paths map CONFIRMED/LOST both ways (storage NONE and
-  count-cap STOP fallbacks).
+- Host test suites (355): docsnap T1–T16b (three-state consumption:
+  upload-failure latch without blink, camera-failure retry, lost-outcome
+  latch) and coordinator T18–T28 — the **real `upload_coordinator.c`**
+  compiled and driven on the host (no mocked return values): publish
+  success + PUBACK never arriving → outcome PUBLISHED with a <2 s return
+  and the record kept PENDING; the unconfirmed record later delivered SENT
+  by a real `do_flush_pass()` (reliable upload fully independent of the
+  blink); bounded flush exit with only foreign acks, unconfirmed photos
+  retained; direct-publish paths mapping PUBLISHED/LOST both ways.
 
 ## Known limitations
 
@@ -111,12 +107,10 @@ regression, `docsnap/test_puback_match_host.c` T17a–h,
 `docsnap/test_coord_outcome_host.c` T18–T23 over the real coordinator)
 pass.
 
-**Version**: 4.3.1.354 (fix commits `7602388e` qos confirmation closure,
-`4bbb751a` upload-failure semantics + per-message puback,
-`ce7cfc3f` three-state outcome through the real coordinator,
-`cc0c2e23` direct-path outcome mapping + unified ack ownership +
-outcome field consumed by docsnap; tests `ed10ec23`; branch tip `ed10ec23`).
+**Version**: 4.3.1.355 (production `aac5422d` — blink restored to
+publish-success semantics, per-message-PUBACK machinery removed per the
+final product ruling; tests `151ec0ce`; branch tip `151ec0ce`).
 
 **Deployment status**: the device fleet baseline runs 4.3.1.350 (six-day
-soak); 4.3.1.354 is built, host-tested and submitted as the code-final
+soak); 4.3.1.355 is built, host-tested and submitted as the code-final
 candidate — device flashing is a separate, individually authorized step.

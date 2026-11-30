@@ -1,4 +1,6 @@
-# Docsnap 验收手册——交付候选 App 350 已部署，验收证据汇总（rev G 口径：发即闪）
+# Docsnap 验收手册——交付候选 App 355 待授权烧录，验收证据汇总（rev H 口径：publish 成功即闪；设备现运行 350）
+
+> rev H 语义（A 2026-11-30 最终裁决）：闪灯=当前照片 MQTT publish 接口返回成功即闪一次，不等待 Broker PUBACK、不等待 NeoMind ACK；可靠上传（持久化/确认/补传）由上传协调器独立负责；防重复抓拍由 docsnap 闩锁独立负责；补传不闪灯。
 
 日期：2026-11-30　候选：App **4.3.1.350** = `7e3344c4745235b2bebb5a04aa31bdc397774d1cea43e8b09951a3d4ccffa0e7`（SWD 双槽部署运行中）
 设备：NE302（Web 凭据见密码管理器，勿入库；MAC `04:ec:a9:20:00:6c` → MQTT 主题 id **`20006C`**；IP 由 DHCP 分配，以 `wl2 ip:` 串口日志为准）
@@ -34,7 +36,8 @@
 - **T2 真实空白纸**：仍建议在五场景采集时执行（blankpaper_baseline 七步规程不变）。
 - **T3 高清字迹**：**720p=正式交付规格（Harry 11-30 拍板）**；判据=NeoMind 已入库照片字迹可辨认（实物在库可查）。4MP 另立项，非本次交付门槛。
 - **T4 断网/重启恢复**：生产实证已覆盖（31/31 补传+断连重连）；主动受控断网测试可选（SIGSTOP broker → 放纸 → 无闪灯 PENDING → SIGCONT → 补传，无需重启 NeoMind）。
-- **T5 真实 NeoMind**：**已达成**（照片直达 NeoMind broker + UI 确认入库）。photo_ack 规则未配置——发即闪语义下非缺口（DESIGN §3）。
+- **T5 真实 NeoMind**：**已达成**（照片直达 NeoMind broker + UI 确认入库）。photo_ack 规则未配置——publish 成功即闪语义下非缺口（DESIGN §3）。
+- **355 宿主回归（真实调用链）**：`test_coord_outcome_host.c` 编译真实 `upload_coordinator.c`——T18 确认→PUBLISHED/SENT；**T19 PUBACK 永不到达→outcome=PUBLISHED（闪灯照常）+ <2s 快返回 + 记录保留 PENDING**；T28 无确认记录经后续 flush 独立送达 SENT；T26/T27 真实 `do_flush_pass()` 无关 ACK 下有界退出+未确认照片保留；T20/T21/T24/T25 直发路径三态双向。docsnap 套件 T1-T16b 三态消费（T15 发布失败不闪/T16 相机失败重试/T16b LOST 不闩）。
 
 ## 3. 运维要点（排障顺序）
 
