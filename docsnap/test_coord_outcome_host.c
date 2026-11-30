@@ -413,6 +413,30 @@ int main(void)
         /* 7 must still be poppable for its owner */
         int mid = 0;
         CHECK(mqtt_service_get_acked_msg_id(&mid, 0) == AICAM_OK && mid == 7);
+        /* App 354 (P0-03): after the mismatch the scanner backed off instead
+         * of immediately re-popping 7 (busy-loop regression guard) */
+        CHECK(harness_delay_calls >= 1);
+    }
+
+    printf("T22b interleaved owners: foreign acks survive two consecutive confirms\n");
+    {
+        reset_all();
+        /* two owners' acks interleaved: 31(foreign),130(ours),32(foreign);
+         * our keep(130) must skip-and-keep both foreign ids, then later the
+         * owner of 31/32 pops them - nothing dropped, nothing stolen. */
+        fake_publish_msg_id = 130;
+        fake_ack_q[0] = 31; fake_ack_q[1] = 130; fake_ack_q[2] = 32; fake_ack_n = 3;
+        int oc = -99;
+        aicam_result_t r = do_enqueue("cap_1796020000_00007", &oc);
+        CHECK(r == AICAM_OK);
+        CHECK(oc == UCC_OUTCOME_CONFIRMED);
+        /* keep() stops at the first match: only 31 was skipped-and-kept;
+         * 32 was never popped by us at all */
+        CHECK(fake_requeue_calls == 1);
+        CHECK(fake_requeue_last == 31);
+        int mid = 0;
+        CHECK(mqtt_service_get_acked_msg_id(&mid, 0) == AICAM_OK && mid == 32);
+        CHECK(mqtt_service_get_acked_msg_id(&mid, 0) == AICAM_OK && mid == 31);
     }
 
     printf("T23 BATCH mode persists and reports PENDING (queued for later flush)\n");
@@ -424,8 +448,54 @@ int main(void)
         aicam_result_t r = do_enqueue("cap_1796020000_00006", &oc);
         CHECK(r == AICAM_OK);
         CHECK(oc == UCC_OUTCOME_PENDING);
-        const char *st = fs_state_of("cap_1796020000_00006");
+        /* seq numbers shift as cases are added - find any persisted meta */
+        const char *st = fs_state_of("cap_");
         CHECK(st && strstr(st, "PENDING"));      /* persisted for the batch flush */
+    }
+
+    printf("T24 direct path (storage NONE): delivers -> CONFIRMED / fails -> LOST\n");
+    {
+        reset_all();
+        fake_cfg.storage = CAPTURE_STORE_NONE;               /* in-memory only */
+        CHECK(upload_coordinator_reload_config() == AICAM_OK);
+        fake_publish_msg_id = 140;
+        fake_ack_q[0] = 140; fake_ack_n = 1;
+        int oc = -99;
+        aicam_result_t r = do_enqueue("cap_1796020000_00008", &oc);
+        CHECK(r == AICAM_OK);
+        CHECK(oc == UCC_OUTCOME_CONFIRMED);                  /* App 354 P0-01 */
+
+        reset_all();
+        fake_cfg.storage = CAPTURE_STORE_NONE;
+        CHECK(upload_coordinator_reload_config() == AICAM_OK);
+        fake_mqtt_running = fake_mqtt_connected = 0;
+        fake_publish_fail = 1;
+        oc = -99;
+        r = do_enqueue("cap_1796020000_00009", &oc);
+        CHECK(r != AICAM_OK);
+        CHECK(oc == UCC_OUTCOME_LOST);                       /* not persisted, not delivered */
+    }
+
+    printf("T25 count cap + STOP: INSTANT falls back to direct -> CONFIRMED\n");
+    {
+        reset_all();
+        fake_cfg.policy = 1;                                 /* STORAGE_POLICY_STOP */
+        fake_cfg.flash_max_records = 16;                     /* = CAPUP_FLASH_RECORDS_MIN */
+        CHECK(upload_coordinator_reload_config() == AICAM_OK);
+        /* fill the flash to the cap: 16 PENDING records (publish fails -> kept) */
+        fake_publish_fail = 1;
+        for (int i = 0; i < 16; i++) {
+            int o = -99;
+            (void)do_enqueue("cap_fill", &o);
+        }
+        /* next capture hits the cap; INSTANT goes direct and is confirmed */
+        fake_publish_fail = 0;
+        fake_publish_msg_id = 150;
+        fake_ack_q[0] = 150; fake_ack_n = 1;
+        int oc = -99;
+        aicam_result_t r = do_enqueue("cap_1796020000_00010", &oc);
+        CHECK(r == AICAM_OK);
+        CHECK(oc == UCC_OUTCOME_CONFIRMED);                  /* App 354 P0-01 */
     }
 
     printf(failures ? "RESULT: FAIL (%d)\n" : "RESULT: ALL PASS\n", failures);

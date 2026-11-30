@@ -30,6 +30,7 @@ static int  fake_capture_calls;
 static char fake_next_id[80];                 /* id the fake capture returns */
 static aicam_result_t fake_capture_result;
 static int  fake_capture_fill_id_on_fail;     /* App 352: photo captured but upload failed */
+static int  fake_capture_outcome_override;    /* App 354: 0=derive from result, else UCC_* */
 aicam_result_t system_service_capture_request(const system_capture_request_t *req,
                                               system_capture_response_t *resp)
 {
@@ -37,9 +38,18 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
     if (resp) {
         resp->result = fake_capture_result;
         resp->duration_ms = 123;
+        int has_photo = (fake_capture_result == AICAM_OK || fake_capture_fill_id_on_fail);
         snprintf(resp->image_id, sizeof(resp->image_id), "%s",
-                 (fake_capture_result == AICAM_OK || fake_capture_fill_id_on_fail)
-                     ? fake_next_id : "");
+                 has_photo ? fake_next_id : "");
+        /* App 354 (P0-02): docsnap consumes upload_outcome directly. */
+        if (fake_capture_outcome_override) {
+            resp->upload_outcome = fake_capture_outcome_override;
+        } else if (!has_photo) {
+            resp->upload_outcome = UCC_OUTCOME_LOST;
+        } else {
+            resp->upload_outcome = (fake_capture_result == AICAM_OK)
+                                       ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_PENDING;
+        }
     }
     return fake_capture_result;
 }
@@ -98,6 +108,7 @@ static void reset_all(void)
     harness_pending = 0; harness_wait_calls = 0;
     fake_capture_calls = 0; fake_next_id[0]=0; fake_capture_result = AICAM_OK;
     fake_capture_fill_id_on_fail = 0;
+    fake_capture_outcome_override = 0;
     fake_blink_calls = 0; fake_last_duty = 0; fake_blink_fail = 0;
     fake_light_restore_calls = 0; fake_set_config_calls = 0; fake_set_brightness_calls = 0;
     memset(&fake_light_cfg, 0, sizeof(fake_light_cfg));
@@ -509,6 +520,35 @@ void test_slot_never_jams(void)
     CHECK(fake_blink_calls == 6);         /* with the old semantics this stuck at 4 */
 }
 
+/* App 354 (P0-02): docsnap consumes the outcome directly - a photo whose
+ * outcome is LOST must NOT latch (placement may be re-captured) and must
+ * not blink, even though an image id came back. */
+void test_lost_outcome_no_latch(void)
+{
+    printf("T16b lost outcome (id set) -> no latch, no blink, re-capture allowed\n");
+    reset_all();
+    fake_capture_result = AICAM_ERROR;         /* upload failed... */
+    fake_capture_fill_id_on_fail = 1;          /* ...and an id came back... */
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_lost_1");
+    fake_capture_outcome_override = UCC_OUTCOME_LOST;   /* ...but the photo was LOST */
+
+    feed_present();
+    CHECK(fake_capture_calls == 1);
+    CHECK(fake_blink_calls == 0);              /* never blinks on a lost photo */
+    /* latch must NOT be open: the same placement re-captures */
+    feed_present();
+    CHECK(fake_capture_calls == 2);
+
+    /* a confirmed round still blinks exactly once */
+    fake_capture_outcome_override = UCC_OUTCOME_CONFIRMED;
+    fake_capture_result = AICAM_OK;
+    feed_absent(); feed_absent(); feed_absent();   /* remove -> re-arm */
+    snprintf(fake_next_id, sizeof(fake_next_id), "cam01_ok_1");
+    feed_present();
+    CHECK(fake_capture_calls == 3);
+    CHECK(fake_blink_calls == 1);
+}
+
 int main(void)
 {
     test_ack_init_window_true();
@@ -525,6 +565,7 @@ int main(void)
     test_slot_never_jams();
     test_upload_failure_semantics();
     test_camera_failure_still_retries();
+    test_lost_outcome_no_latch();
 
     test_normal_flow();
     test_capture_failure();

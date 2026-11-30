@@ -51,9 +51,16 @@ static void qreset(uint64_t now, uint64_t adv)
     qn = 0; pops = 0;
 }
 
-/* requeue hook for the keep-variant tests (App 353) */
+/* requeue hook for the keep-variant tests (App 353/354) */
 static int rq_log[8], rq_n;
 static int frequeue(int mid, void *ctx) { (void)ctx; rq_log[rq_n++ & 7] = mid; return 1; }
+static int  rq_fail_mode;                     /* when set, requeue always fails */
+static int  rq_attempts;
+static int  frequeue_fail(int mid, void *ctx) { (void)mid; (void)ctx; rq_attempts++; return 0; }
+/* counting sleep: records every backoff call (App 354 P0-03) */
+static int  sleep_calls;
+static uint32_t sleep_last_ms;
+static void fsleep(uint32_t ms, void *ctx) { (void)ctx; sleep_calls++; sleep_last_ms = ms; }
 
 int main(void)
 {
@@ -102,26 +109,50 @@ int main(void)
     /* --- keep variants (App 353: mismatches requeued, not dropped) --- */
     printf("T17f keep: mismatched id is handed back, own id still confirms\n");
     {
-        qreset(1000, 0); rq_n = 0;
+        qreset(1000, 0); rq_n = 0; sleep_calls = 0;
         q[0] = 7; q[1] = 42; qn = 2;
-        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, NULL) == 1);
+        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, fsleep, NULL) == 1);
         CHECK(rq_n == 1 && rq_log[0] == 7);      /* 7 requeued for its owner */
+        CHECK(sleep_calls == 1);                 /* App 354: rescan backoff ran */
+        CHECK(sleep_last_ms == 20);              /* ...with the bounded slice */
     }
 
     printf("T17g keep: requeue-then-repop scenario, multiple mismatches all kept\n");
     {
-        qreset(1000, 0); rq_n = 0;
+        qreset(1000, 0); rq_n = 0; sleep_calls = 0;
         q[0] = 3; q[1] = 4; q[2] = 42; qn = 3;
-        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, NULL) == 1);
+        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, fsleep, NULL) == 1);
         CHECK(rq_n == 2 && rq_log[0] == 3 && rq_log[1] == 4);
+        CHECK(sleep_calls == 2);                 /* backoff after each requeue */
     }
 
     printf("T17h keep: timeout still returns 0 even with requeue hook\n");
     {
         qreset(1000, 0); rq_n = 0;
         q[0] = 9; qn = 1;
-        CHECK(puback_match_keep(42, 1000, fnow, fpop, frequeue, NULL) == 0);
+        CHECK(puback_match_keep(42, 1000, fnow, fpop, frequeue, fsleep, NULL) == 0);
         CHECK(rq_n == 1 && rq_log[0] == 9);      /* 9 was kept before the timeout */
+    }
+
+    printf("T17i keep: no sleep hook is legal (legacy single-scanner)\n");
+    {
+        qreset(1000, 0); rq_n = 0;
+        q[0] = 5; q[1] = 42; qn = 2;
+        CHECK(puback_match_keep(42, 5000, fnow, fpop, frequeue, NULL, NULL) == 1);
+        CHECK(rq_n == 1 && rq_log[0] == 5);
+    }
+
+    printf("T17j keep: failing requeue is retried a bounded number of times\n");
+    {
+        qreset(1000, 0); rq_attempts = 0; sleep_calls = 0;
+        rq_fail_mode = 1;
+        q[0] = 9; qn = 1;
+        /* mid 9 pops once, requeue fails 3x (with backoff), 9 is gone ->
+         * next pop times out: bounded, never spins forever */
+        CHECK(puback_match_keep(42, 1000, fnow, fpop, frequeue_fail, fsleep, NULL) == 0);
+        CHECK(rq_attempts == 3);                 /* PUBACK_REQUEUE_RETRIES */
+        CHECK(sleep_calls >= 2);                 /* backoff between the retries */
+        rq_fail_mode = 0;
     }
 
     printf(failures ? "RESULT: FAIL (%d)\n" : "RESULT: ALL PASS\n", failures);
