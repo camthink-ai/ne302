@@ -5,7 +5,7 @@
 /* App 354 P0-02: three-state upload outcome (mirrors the real header) */
 #define UCC_OUTCOME_LOST       (-1)
 #define UCC_OUTCOME_PENDING     0
-#define UCC_OUTCOME_CONFIRMED   1
+#define UCC_OUTCOME_PUBLISHED   1
 typedef enum { RECORD_STATE_PENDING=0, RECORD_STATE_SENT=1, RECORD_STATE_FAILED=2,
   RECORD_STATE_LOCAL=3 } record_state_t;
 typedef struct { char id[64]; record_state_t state; uint64_t timestamp; uint32_t size;

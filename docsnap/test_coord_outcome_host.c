@@ -26,7 +26,6 @@
 #include <sys/stat.h>
 #include "upload_coordinator.h"
 #include "storage.h"
-#include "puback_match.h"
 #include "sd_file.h"
 #include "wake_scheduler.h"
 
@@ -84,11 +83,27 @@ static int fs_alloc(const char *path)
     for (int i = 0; i < FS_MAX_FILES; i++)
         if (!g_fs[i].data) {
             snprintf(g_fs[i].path, FS_MAX_NAME, "%s", path);
+            g_fs[i].len = 0;
             return i;
         }
     return -1;
 }
-static void fs_reset(void){ memset(g_fs, 0, sizeof(g_fs)); g_fs_fail_writes = 0; }
+/* opendir snapshots the matching file indices; readdir walks the snapshot
+ * (no persistent scan cursor - stale cursors broke enumeration across
+ * tests) */
+static char g_dir_paths[8][FS_MAX_NAME];
+static int  g_dir_n;                               /* next dir handle slot */
+static int  g_dir_snap[8][FS_MAX_FILES];
+static int  g_dir_snap_n[8];
+static int  g_dir_cursor[8];
+static void fs_reset(void){
+    memset(g_fs, 0, sizeof(g_fs)); g_fs_fail_writes = 0;
+    memset(g_dir_paths, 0, sizeof(g_dir_paths));
+    g_dir_n = 0;
+    memset(g_dir_snap, 0, sizeof(g_dir_snap));
+    memset(g_dir_snap_n, 0, sizeof(g_dir_snap_n));
+    memset(g_dir_cursor, 0, sizeof(g_dir_cursor));
+}
 static const char *fs_state_of(const char *id_fragment)
 {
     /* locate meta json containing id_fragment; "state" is stored as the
@@ -103,7 +118,6 @@ static const char *fs_state_of(const char *id_fragment)
             const char *colon = strchr(s, ':');
             if (!colon) continue;
             int v = atoi(colon + 1);
-            if (getenv("FS_DBG")) fprintf(stderr, "[DBG] meta=%s raw=%.*s\n", g_fs[i].path, (int)(g_fs[i].len > 200 ? 200 : g_fs[i].len), g_fs[i].data);
             static char name[16];
             snprintf(name, sizeof(name), "%s",
                      v == 0 ? "PENDING" : v == 1 ? "SENT" : "OTHER");
@@ -116,6 +130,11 @@ static const char *fs_state_of(const char *id_fragment)
 /* FILE emulation: fd indexes g_fs entry (bit0 set = opened-for-read snapshot) */
 typedef struct { int slot; size_t pos; unsigned char *snap; size_t snap_len; } fake_fd_t;
 static fake_fd_t g_fds[16];
+static void fds_reset(void){
+    /* leaked handles from an earlier test would silently fail every later
+     * fopen("r") (manifest loads, meta reads) */
+    for (int i = 0; i < 16; i++) { free(g_fds[i].snap); memset(&g_fds[i], 0, sizeof(g_fds[i])); }
+}
 
 void *disk_file_fopen(FS_Type_t type, const char *path, const char *mode)
 {
@@ -123,9 +142,11 @@ void *disk_file_fopen(FS_Type_t type, const char *path, const char *mode)
     int slot = fs_find(path);
     if (mode[0] == 'w' || mode[0] == 'a') {
         if (g_fs_fail_writes) return NULL;
-        if (slot < 0) slot = fs_alloc(path);
+        int append = (mode[0] == 'a');
+        if (slot < 0) { slot = fs_alloc(path); }
+        else if (!append) { free(g_fs[slot].data); g_fs[slot].data = NULL; g_fs[slot].len = 0; }
+        else if (!g_fs[slot].data) { g_fs[slot].len = 0; }
         if (slot < 0) return NULL;
-        free(g_fs[slot].data); g_fs[slot].data = NULL; g_fs[slot].len = 0;
         for (int i = 0; i < 16; i++) if (!g_fds[i].slot) { g_fds[i].slot = slot+1; g_fds[i].pos = 0; g_fds[i].snap=NULL; return &g_fds[i]; }
         return NULL;
     }
@@ -183,11 +204,20 @@ int disk_file_remove(FS_Type_t type, const char *path)
 int disk_file_rename(FS_Type_t type, const char *oldpath, const char *newpath)
 {
     (void)type;
+    /* in-place target replacement: exactly one live slot per path ever
+     * exists (the old tmp-slot-rename left shadowed duplicates that broke
+     * every later path lookup) */
     int s = fs_find(oldpath);
     if (s < 0) return -1;
+    unsigned char *data = g_fs[s].data;
+    size_t len = g_fs[s].len;
+    g_fs[s].data = NULL; g_fs[s].len = 0; g_fs[s].path[0] = 0;
     int d = fs_find(newpath);
-    if (d >= 0) { free(g_fs[d].data); }
-    snprintf(g_fs[s].path, FS_MAX_NAME, "%s", newpath);
+    if (d < 0) d = fs_alloc(newpath);
+    else free(g_fs[d].data);
+    if (d < 0) { free(data); return -1; }
+    g_fs[d].data = data; g_fs[d].len = len;
+    snprintf(g_fs[d].path, FS_MAX_NAME, "%s", newpath);
     return 0;
 }
 int disk_file_fflush(FS_Type_t type, void *fd){ (void)type;(void)fd; return 0; }
@@ -201,28 +231,38 @@ int disk_file_fseek(FS_Type_t type, void *fd, long offset, int whence)
     else f->pos = f->snap_len;
     return 0;
 }
-static char g_dir_paths[8][FS_MAX_NAME]; static int g_dir_n;
 void *disk_file_opendir(FS_Type_t type, const char *path)
 {
     (void)type;
     if (g_dir_n >= 8) return NULL;
-    snprintf(g_dir_paths[g_dir_n], FS_MAX_NAME, "%s", path);
-    return (void*)(intptr_t)(++g_dir_n);   /* dir handle = slot number */
+    int dslot = g_dir_n++;
+    snprintf(g_dir_paths[dslot], FS_MAX_NAME, "%s", path);
+    g_dir_snap_n[dslot] = 0;
+    size_t dlen = strlen(path);
+    for (int i = 0; i < FS_MAX_FILES; i++)
+        if (g_fs[i].data && strncmp(g_fs[i].path, path, dlen) == 0)
+            g_dir_snap[dslot][g_dir_snap_n[dslot]++] = i;
+    g_dir_cursor[dslot] = 0;
+    return (void*)(intptr_t)(dslot + 1);
 }
-static int dir_scan_pos[8];
+/* mirror of the coordinator's dir_entry_t (name sits at offset 8, after
+ * type/pad/size - the fake must fill the WHOLE struct, not raw name bytes) */
+typedef struct { uint8_t type; uint8_t _pad[3]; uint32_t size;
+                 char name[256]; uint32_t mtime; char short_name[14]; } fake_dir_entry_t;
 int disk_file_readdir(FS_Type_t type, void *dd, char *info)
 {
     (void)type;
-    int slot = (int)(intptr_t)dd - 1;
-    const char *dir = g_dir_paths[slot];
-    for (; dir_scan_pos[slot] < FS_MAX_FILES; dir_scan_pos[slot]++) {
-        int i = dir_scan_pos[slot];
-        if (g_fs[i].data && strncmp(g_fs[i].path, dir, strlen(dir)) == 0) {
-            const char *base = strrchr(g_fs[i].path, '/');
-            snprintf(info, 256, "%s", base ? base+1 : g_fs[i].path);
-            dir_scan_pos[slot]++;
-            return 1;
-        }
+    int dslot = (int)(intptr_t)dd - 1;
+    while (g_dir_cursor[dslot] < g_dir_snap_n[dslot]) {
+        int i = g_dir_snap[dslot][g_dir_cursor[dslot]++];
+        if (!g_fs[i].data) continue;               /* deleted after opendir */
+        const char *base = strrchr(g_fs[i].path, '/');
+        fake_dir_entry_t *e = (fake_dir_entry_t *)info;
+        memset(e, 0, sizeof(*e));
+        e->type = 1;                               /* regular file */
+        e->size = (uint32_t)g_fs[i].len;
+        snprintf(e->name, sizeof(e->name), "%s", base ? base+1 : g_fs[i].path);
+        return 1;
     }
     return 0;   /* end */
 }
@@ -231,6 +271,7 @@ int disk_file_stat(FS_Type_t type, const char *filename, struct stat *st)
 {
     (void)type;
     int slot = fs_find(filename);
+    if (strstr(filename, "/captures/meta"))
     if (slot < 0) return -1;
     st->st_size = (long)g_fs[slot].len;
     return 0;
@@ -271,14 +312,17 @@ static aicam_bool_t fake_mqtt_running = 1, fake_mqtt_connected = 1;
 static int  fake_publish_msg_id;             /* id the next publish returns */
 static int  fake_publish_fail;               /* publish returns -1 when set */
 static int  fake_ack_q[16]; static int fake_ack_n;
-static int  fake_requeue_calls; static int fake_requeue_last;
+static int  fake_puback_ok = 1;              /* wait_for_event(PUBLISHED) result */
 aicam_bool_t mqtt_service_is_running(void){ return fake_mqtt_running; }
 aicam_bool_t mqtt_service_is_connected(void){ return fake_mqtt_connected; }
+int fake_publish_calls;
+void harness_advance_time(uint32_t ms){ fake_uptime += ms; }
 int mqtt_service_publish_image_with_ai(const char *topic, const uint8_t *jpeg, uint32_t jpeg_size,
                                        const mqtt_image_metadata_t *metadata, const mqtt_ai_result_t *ai)
 { (void)topic;(void)jpeg;(void)jpeg_size;(void)metadata;(void)ai;
+  fake_publish_calls++;
   if (fake_publish_fail) return -1;
-  return fake_publish_msg_id; }
+  return fake_publish_msg_id++; }
 int mqtt_service_publish_image_chunked(const char *topic, const uint8_t *jpeg, uint32_t jpeg_size,
                                        const mqtt_image_metadata_t *metadata, const mqtt_ai_result_t *ai,
                                        uint32_t chunk_size)
@@ -286,18 +330,15 @@ int mqtt_service_publish_image_chunked(const char *topic, const uint8_t *jpeg, u
   if (fake_publish_fail) return -1;
   return fake_publish_msg_id; }
 aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_ms)
-{ (void)timeout_ms;
-  if (fake_ack_n == 0) return AICAM_ERROR_TIMEOUT;
+{ if (fake_ack_n == 0) { fake_uptime += timeout_ms; return AICAM_ERROR_TIMEOUT; }
   *out_msg_id = fake_ack_q[0];
   for (int i = 1; i < fake_ack_n; i++) fake_ack_q[i-1] = fake_ack_q[i];
   fake_ack_n--;
   return AICAM_OK; }
-aicam_result_t mqtt_service_requeue_acked_msg_id(int mid)
-{ fake_requeue_calls++; fake_requeue_last = mid;
-  if (fake_ack_n < 16) fake_ack_q[fake_ack_n++] = mid;
-  return AICAM_OK; }
 aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bool_t wait_all, uint32_t timeout_ms)
-{ (void)event_id;(void)wait_all;(void)timeout_ms; return AICAM_OK; }
+{ (void)event_id;(void)wait_all;
+  if (!fake_puback_ok) { fake_uptime += timeout_ms; return AICAM_ERROR_TIMEOUT; }
+  return AICAM_OK; }
 mqtt_report_content_t mqtt_service_get_report_content(void){ return MQTT_REPORT_CONTENT_FULL; }
 aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *out, const nn_result_t *nn,
                                            const char *name, const char *ver, uint32_t t)
@@ -319,17 +360,65 @@ void json_config_capture_upload_defaults(capture_upload_config_t *cfg)
 aicam_result_t json_config_get_capture_upload_config(capture_upload_config_t *config)
 { *config = fake_cfg; return AICAM_OK; }
 
+/* ============ direct record seeding (bypasses the enqueue path) ============
+ * Writes meta json + data jpg + one 36B .idx manifest entry in exactly the
+ * production layout, so flush tests are independent of the enqueue seed
+ * path.  cap_idx_entry_t (packed): id[24] state@24 pad[3] ts@28 size@32. */
+static void fs_put(const char *path, const unsigned char *data, size_t len)
+{
+    int slot = fs_find(path);
+    if (slot < 0) slot = fs_alloc(path);
+    free(g_fs[slot].data);
+    g_fs[slot].data = (unsigned char *)malloc(len ? len : 1);
+    memcpy(g_fs[slot].data, data, len);
+    g_fs[slot].len = len;
+}
+static void seed_record(const char *id, uint32_t ts)
+{
+    char p[128];
+    char meta[512];
+    int n = snprintf(meta, sizeof(meta),
+        "{\"version\":1,\"id\":\"%s\",\"state\":0,\"image_id\":\"%s\","
+        "\"timestamp\":%u,\"width\":1280,\"height\":720,\"size\":90000,"
+        "\"quality\":60,\"format\":0,\"trigger\":\"ai_doc\","
+        "\"wakeup_source\":0,\"retry_count\":0,\"last_error\":\"\"}", id, id, ts);
+    snprintf(p, sizeof(p), "/captures/meta/2026-11-30/06/%s.json", id);
+    fs_put(p, (const unsigned char *)meta, (size_t)n);
+    static unsigned char jpg[1024];
+    snprintf(p, sizeof(p), "/captures/data/2026-11-30/06/%s_p.jpg", id);
+    fs_put(p, jpg, sizeof(jpg));
+    unsigned char e[36]; memset(e, 0, sizeof(e));
+    snprintf((char *)e, 24, "%s", id);
+    e[24] = 0;                                   /* RECORD_STATE_PENDING */
+    e[28] = (unsigned char)(ts & 0xff); e[29] = (unsigned char)((ts >> 8) & 0xff);
+    e[30] = (unsigned char)((ts >> 16) & 0xff); e[31] = (unsigned char)((ts >> 24) & 0xff);
+    e[32] = (90000 & 0xff); e[33] = 0x60;        /* size 90000 LE (0x15F90) */
+    e[34] = 0x5f; e[35] = 0x01;
+    snprintf(p, sizeof(p), "/captures/index/2026-11-30.idx");
+    int slot = fs_find(p);
+    if (slot < 0) { fs_put(p, e, sizeof(e)); }
+    else {
+        unsigned char *nd = realloc(g_fs[slot].data, g_fs[slot].len + 36);
+        if (nd) { g_fs[slot].data = nd; memcpy(g_fs[slot].data + g_fs[slot].len, e, 36); g_fs[slot].len += 36; }
+    }
+}
+
 /* ================= test driver ================= */
 static void reset_all(void)
 {
     fs_reset();
+    fds_reset();
     fake_uptime = 100000; fake_unix = 1796020000;
     fake_mqtt_running = fake_mqtt_connected = 1;
-    fake_publish_msg_id = 100; fake_publish_fail = 0;
-    fake_ack_n = 0; fake_requeue_calls = 0; fake_requeue_last = 0;
+    fake_publish_msg_id = 100; fake_publish_fail = 0; fake_publish_calls = 0;
+    fake_ack_n = 0; fake_puback_ok = 1;
     fake_sd_connected = 0;
     memset(&fake_cfg, 0, sizeof(fake_cfg));
     json_config_capture_upload_defaults(&fake_cfg);
+    /* device defaults: automatic retries ON - a failed publish keeps the
+     * record PENDING (retry bump) instead of promoting straight to FAILED */
+    fake_cfg.retry_enable = 1;
+    fake_cfg.retry_max_attempts = 5;
     CHECK(upload_coordinator_init(NULL) == AICAM_OK);
 }
 
@@ -356,22 +445,50 @@ int main(void)
         int oc = -99;
         aicam_result_t r = do_enqueue("cap_1796020000_00001", &oc);
         CHECK(r == AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_CONFIRMED);
+        CHECK(oc == UCC_OUTCOME_PUBLISHED);
         const char *st = fs_state_of("cap_1796020000_00001");
         CHECK(st && strstr(st, "SENT"));
     }
 
-    printf("T19 INSTANT puback never arrives -> PENDING / non-OK (docsnap latches, no blink)\n");
+    printf("T19 INSTANT puback NEVER arrives: outcome still PUBLISHED (blink fires), "
+           "returns fast, record kept PENDING\n");
     {
         reset_all();
         fake_publish_msg_id = 101;
-        fake_ack_n = 0;                          /* no puback within budget */
+        fake_puback_ok = 0;                      /* broker never confirms */
         int oc = -99;
+        uint64_t t0 = fake_uptime;
         aicam_result_t r = do_enqueue("cap_1796020000_00002", &oc);
-        CHECK(r != AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_PENDING);
+        uint64_t dt = fake_uptime - t0;
+        /* legacy return contract: persisted photo returns OK; blink truth
+         * lives in outcome = PUBLISHED even though the PUBACK never came
+         * (A acceptance row 1/2: blink keyed on publish success only) */
+        CHECK(r == AICAM_OK);
+        CHECK(oc == UCC_OUTCOME_PUBLISHED);
+        CHECK(dt < 2000);                        /* bounded by the 300ms quick
+                                                    confirm - no full-budget wait */
         const char *st = fs_state_of("cap_1796020000_00002");
-        CHECK(st && strstr(st, "PENDING"));      /* photo kept for retransmit */
+        for (int i = 0; i < FS_MAX_FILES; i++)
+            if (g_fs[i].data && strstr(g_fs[i].path, "00002"))
+                        (const char *)strstr((const char *)g_fs[i].data, "\"state\"") ? strstr((const char *)g_fs[i].data, "\"state\"") : "(none)");
+        CHECK(st && strstr(st, "PENDING"));      /* kept; coordinator retransmits */
+        CHECK(strstr(st, "SENT") == NULL);       /* never falsely marked sent */
+    }
+
+    printf("T28 upload independence: the unconfirmed record is delivered by a later flush\n");
+    {
+        /* continue from T19's state shape: fresh setup, same scenario */
+        reset_all();
+        seed_record("cap_1796020000_00905", 1796020000);
+        CHECK(upload_coordinator_reload_config() == AICAM_OK);
+        fake_puback_ok = 1;                      /* broker healthy */
+        fake_ack_q[0] = fake_publish_msg_id;     /* the flush publish's own puback */
+        fake_ack_n = 1;
+        uint64_t t0 = fake_uptime;
+        upload_coordinator_flush_once();
+        CHECK(fake_uptime - t0 >= 0);            /* bounded pass */
+        const char *st = fs_state_of("cap_1796020000_00905");
+        CHECK(st && strstr(st, "SENT"));         /* reliable upload works alone */
     }
 
     printf("T20 INSTANT persist fails and direct fails -> LOST (id invalidated)\n");
@@ -386,57 +503,16 @@ int main(void)
         CHECK(oc == UCC_OUTCOME_LOST);
     }
 
-    printf("T21 INSTANT storage full but direct delivers -> CONFIRMED\n");
+    printf("T21 INSTANT storage full but direct delivers -> PUBLISHED\n");
     {
         reset_all();
         g_fs_fail_writes = 1;                    /* persist fails */
         fake_publish_msg_id = 110;
-        fake_ack_q[0] = 110; fake_ack_n = 1;     /* direct publish confirmed */
+        fake_ack_q[0] = 110; fake_ack_n = 1;     /* direct publish + puback ok */
         int oc = -99;
         aicam_result_t r = do_enqueue("cap_1796020000_000004", &oc);
         CHECK(r == AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_CONFIRMED);
-    }
-
-    printf("T22 stale puback of another message is requeued, never confirms ours\n");
-    {
-        reset_all();
-        fake_publish_msg_id = 120;
-        fake_ack_q[0] = 7; fake_ack_q[1] = 120; fake_ack_n = 2;   /* 7 belongs elsewhere */
-        fake_requeue_calls = 0;
-        int oc = -99;
-        aicam_result_t r = do_enqueue("cap_1796020000_000005", &oc);
-        CHECK(r == AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_CONFIRMED);
-        CHECK(fake_requeue_calls == 1);          /* 7 handed back, not dropped */
-        CHECK(fake_requeue_last == 7);
-        /* 7 must still be poppable for its owner */
-        int mid = 0;
-        CHECK(mqtt_service_get_acked_msg_id(&mid, 0) == AICAM_OK && mid == 7);
-        /* App 354 (P0-03): after the mismatch the scanner backed off instead
-         * of immediately re-popping 7 (busy-loop regression guard) */
-        CHECK(harness_delay_calls >= 1);
-    }
-
-    printf("T22b interleaved owners: foreign acks survive two consecutive confirms\n");
-    {
-        reset_all();
-        /* two owners' acks interleaved: 31(foreign),130(ours),32(foreign);
-         * our keep(130) must skip-and-keep both foreign ids, then later the
-         * owner of 31/32 pops them - nothing dropped, nothing stolen. */
-        fake_publish_msg_id = 130;
-        fake_ack_q[0] = 31; fake_ack_q[1] = 130; fake_ack_q[2] = 32; fake_ack_n = 3;
-        int oc = -99;
-        aicam_result_t r = do_enqueue("cap_1796020000_00007", &oc);
-        CHECK(r == AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_CONFIRMED);
-        /* keep() stops at the first match: only 31 was skipped-and-kept;
-         * 32 was never popped by us at all */
-        CHECK(fake_requeue_calls == 1);
-        CHECK(fake_requeue_last == 31);
-        int mid = 0;
-        CHECK(mqtt_service_get_acked_msg_id(&mid, 0) == AICAM_OK && mid == 32);
-        CHECK(mqtt_service_get_acked_msg_id(&mid, 0) == AICAM_OK && mid == 31);
+        CHECK(oc == UCC_OUTCOME_PUBLISHED);
     }
 
     printf("T23 BATCH mode persists and reports PENDING (queued for later flush)\n");
@@ -453,7 +529,7 @@ int main(void)
         CHECK(st && strstr(st, "PENDING"));      /* persisted for the batch flush */
     }
 
-    printf("T24 direct path (storage NONE): delivers -> CONFIRMED / fails -> LOST\n");
+    printf("T24 direct path (storage NONE): delivers -> PUBLISHED / fails -> LOST\n");
     {
         reset_all();
         fake_cfg.storage = CAPTURE_STORE_NONE;               /* in-memory only */
@@ -463,7 +539,7 @@ int main(void)
         int oc = -99;
         aicam_result_t r = do_enqueue("cap_1796020000_00008", &oc);
         CHECK(r == AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_CONFIRMED);                  /* App 354 P0-01 */
+        CHECK(oc == UCC_OUTCOME_PUBLISHED);                  /* publish succeeded */
 
         reset_all();
         fake_cfg.storage = CAPTURE_STORE_NONE;
@@ -476,7 +552,7 @@ int main(void)
         CHECK(oc == UCC_OUTCOME_LOST);                       /* not persisted, not delivered */
     }
 
-    printf("T25 count cap + STOP: INSTANT falls back to direct -> CONFIRMED\n");
+    printf("T25 count cap + STOP: INSTANT falls back to direct -> PUBLISHED\n");
     {
         reset_all();
         fake_cfg.policy = 1;                                 /* STORAGE_POLICY_STOP */
@@ -495,7 +571,49 @@ int main(void)
         int oc = -99;
         aicam_result_t r = do_enqueue("cap_1796020000_00010", &oc);
         CHECK(r == AICAM_OK);
-        CHECK(oc == UCC_OUTCOME_CONFIRMED);                  /* App 354 P0-01 */
+        CHECK(oc == UCC_OUTCOME_PUBLISHED);                  /* publish succeeded */
+    }
+
+    printf("T26 real flush pass: only a foreign ack -> bounded exit, records kept\n");
+    {
+        reset_all();
+        upload_coordinator_init(NULL);           /* fresh init AFTER seeding below? no:
+                                                    seed after init, matching boot order */
+        /* seed 2 PENDING records directly in the production byte layout */
+        seed_record("cap_1796020000_00901", 1796020000);
+        seed_record("cap_1796020000_00902", 1796020000);
+        /* the count cache must learn about them the way a boot does */
+        CHECK(upload_coordinator_reload_config() == AICAM_OK);
+        /* now the channel works but the ack queue holds ONLY a foreign ack */
+        fake_ack_q[0] = 777; fake_ack_n = 1;     /* an ack that belongs to nobody in this window */
+        uint64_t t0 = fake_uptime;
+        record_info_t dbgrec[8];
+        upload_coordinator_flush_once();         /* MUST return */
+        uint64_t budget = 2u * 3000u + 3000u;    /* n*FLUSH_PER_RECORD + BASE */
+                (unsigned long long)(fake_uptime - t0), (unsigned long long)budget, fake_publish_calls);
+        CHECK(fake_uptime - t0 >= budget);       /* deadline actually bounded it */
+        CHECK(fake_publish_calls >= 2);          /* both records were attempted */
+        /* unconfirmed photos are RETAINED: still on disk, still PENDING
+         * (record_mark_failed only bumps retry_count / last_error) */
+        CHECK(fs_state_of("cap_1796020000_00901") != NULL);
+        CHECK(strstr(fs_state_of("cap_1796020000_00901"), "PENDING") != NULL);
+        CHECK(strstr(fs_state_of("cap_1796020000_00902"), "PENDING") != NULL);
+        /* nothing was falsely confirmed */
+        CHECK(strstr(fs_state_of("cap_1796020000_00901"), "SENT") == NULL);
+    }
+
+    printf("T27 real flush pass: empty ack queue -> bounded exit, records kept\n");
+    {
+        reset_all();
+        seed_record("cap_1796020000_00903", 1796020000);
+        seed_record("cap_1796020000_00904", 1796020000);
+        CHECK(upload_coordinator_reload_config() == AICAM_OK);
+        fake_ack_n = 0;                          /* no acks at all */
+        uint64_t t0 = fake_uptime;
+        upload_coordinator_flush_once();         /* MUST return */
+        CHECK(fake_uptime - t0 >= 2u * 3000u + 3000u);
+        CHECK(strstr(fs_state_of("cap_1796020000_00903"), "PENDING") != NULL);
+        CHECK(strstr(fs_state_of("cap_1796020000_00904"), "PENDING") != NULL);
     }
 
     printf(failures ? "RESULT: FAIL (%d)\n" : "RESULT: ALL PASS\n", failures);

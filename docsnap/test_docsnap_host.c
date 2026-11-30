@@ -48,7 +48,7 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
             resp->upload_outcome = UCC_OUTCOME_LOST;
         } else {
             resp->upload_outcome = (fake_capture_result == AICAM_OK)
-                                       ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_PENDING;
+                                       ? UCC_OUTCOME_PUBLISHED : UCC_OUTCOME_PENDING;
         }
     }
     return fake_capture_result;
@@ -540,7 +540,7 @@ void test_lost_outcome_no_latch(void)
     CHECK(fake_capture_calls == 2);
 
     /* a confirmed round still blinks exactly once */
-    fake_capture_outcome_override = UCC_OUTCOME_CONFIRMED;
+    fake_capture_outcome_override = UCC_OUTCOME_PUBLISHED;
     fake_capture_result = AICAM_OK;
     feed_absent(); feed_absent(); feed_absent();   /* remove -> re-arm */
     snprintf(fake_next_id, sizeof(fake_next_id), "cam01_ok_1");

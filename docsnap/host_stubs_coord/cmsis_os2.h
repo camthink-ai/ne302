@@ -37,5 +37,6 @@ extern void harness_osThreadNew_hook(void(*fn)(void*), void *arg);
 static inline osThreadId_t osThreadNew(void(*fn)(void*),void *arg,const osThreadAttr_t *a){ (void)a; harness_osThreadNew_hook(fn,arg); return (void*)4; }
 static inline int osThreadTerminate(osThreadId_t t){(void)t;return osOK;}
 static inline int osThreadJoin(osThreadId_t t){(void)t;return osOK;}
-static inline void osDelay(uint32_t ms){(void)ms;harness_delay_calls++;}
+extern void harness_advance_time(uint32_t ms);   /* test-provided fake-clock driver */
+static inline void osDelay(uint32_t ms){ (void)ms; harness_delay_calls++; harness_advance_time(ms); }
 #endif
