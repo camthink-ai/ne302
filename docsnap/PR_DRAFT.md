@@ -42,15 +42,19 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   (published, own-id PUBACK matched), PENDING (persisted, upload
   unconfirmed → kept and retransmitted, latch opens so the same placement
   is never re-captured, LED does **not** blink), LOST (not persisted and
-  not delivered → nothing is reported, next detection retries). The
-  INSTANT path propagates `upload_one_record`'s real return value instead
-  of an unconditional success; the storage-full direct-publish fallback is
-  matched the same way.
-- **Per-message PUBACK matching**: a photo is confirmed sent only when the
-  broker acks **its own** message id (`puback_match` unit); mismatched
-  pubacks are handed back to the shared ack queue (`mqtt_service_requeue_acked_msg_id`)
-  so a confirmation belonging to another concurrent upload task is never
-  dropped, and they never confirm a newer photo.
+  not delivered → nothing is reported, next detection retries). EVERY
+  enqueue exit maps the outcome, including the four direct-publish fast
+  paths (storage NONE, storage-full STOP, count-cap fallbacks). The
+  outcome travels verbatim in `system_capture_response_t.upload_outcome`
+  and docsnap switches on it directly — no inference from
+  (image id non-empty) + (return == AICAM_OK).
+- **Per-message PUBACK matching with unified ack ownership**: a photo is
+  confirmed sent only when the broker acks **its own** message id
+  (`puback_match` unit); mismatched pubacks are handed back to the shared
+  ack queue (`mqtt_service_requeue_acked_msg_id`) with a bounded rescan
+  backoff, so foreground capture and background flush alternate instead of
+  busy-looping on each other's ids, and no confirmation is ever dropped or
+  stolen (all queue consumers follow the same pop/keep-or-requeue rule).
 - **MQTT robustness (347–351 lineage)**: `ms_network_t` magic guard
   (mitigation for an out-of-bounds writer that corrupted slab-pool lock
   fields; *mitigation only — see limitations*), cooperative MQTT stop with
@@ -74,14 +78,17 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   reproduces the deployed package with only 464 differing bytes
   (build timestamps, packer signature consequences, 1 byte in an IRQ
   vector) — source↔artifact correspondence verified.
-- Host test suites (353): docsnap T1–T16 (upload-failure semantics,
-  camera-failure retry), puback T17a–h (exact/stale/timeout/invalid +
-  keep variants), coordinator T18–T23 — the **real `upload_coordinator.c`**
+- Host test suites (354): docsnap T1–T16b (upload-failure semantics,
+  camera-failure retry, lost-outcome latch), puback T17a–j (exact/stale/
+  timeout/invalid + keep variants with bounded rescan backoff and bounded
+  requeue retries), coordinator T18–T25 — the **real `upload_coordinator.c`**
   is compiled and driven on the host (no mocked return values): confirmed
   → OK/CONFIRMED with the record moved to SENT; unconfirmed → non-OK/
   PENDING with the record kept for retransmit; persist+direct failure →
-  LOST; foreign puback requeued and still poppable by its owner; BATCH
-  persists as PENDING.
+  LOST; foreign and interleaved pubacks requeued and still poppable by
+  their owners (with backoff evidence); BATCH persists as PENDING; the
+  direct-publish paths map CONFIRMED/LOST both ways (storage NONE and
+  count-cap STOP fallbacks).
 
 ## Known limitations
 
@@ -104,11 +111,12 @@ regression, `docsnap/test_puback_match_host.c` T17a–h,
 `docsnap/test_coord_outcome_host.c` T18–T23 over the real coordinator)
 pass.
 
-**Version**: 4.3.1.353 (fix commits `7602388e` qos confirmation closure,
+**Version**: 4.3.1.354 (fix commits `7602388e` qos confirmation closure,
 `4bbb751a` upload-failure semantics + per-message puback,
-`ce7cfc3f` three-state outcome through the real coordinator + no-drop
-puback requeue; tests `ff6eba7c`; branch tip `ff6eba7c`).
+`ce7cfc3f` three-state outcome through the real coordinator,
+`cc0c2e23` direct-path outcome mapping + unified ack ownership +
+outcome field consumed by docsnap; tests `ed10ec23`; branch tip `ed10ec23`).
 
 **Deployment status**: the device fleet baseline runs 4.3.1.350 (six-day
-soak); 4.3.1.353 is built, host-tested and submitted as the code-final
+soak); 4.3.1.354 is built, host-tested and submitted as the code-final
 candidate — device flashing is a separate, individually authorized step.
