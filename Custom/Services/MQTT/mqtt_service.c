@@ -2513,6 +2513,20 @@ aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_m
     return AICAM_OK;
 }
 
+aicam_result_t mqtt_service_requeue_acked_msg_id(int mid)
+{
+    if (!g_mqtt_service.initialized || !g_mqtt_service.ack_msg_queue) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    /* Put the id back so its rightful owner (another concurrent upload
+     * task) can still pop it.  App 353: mismatched pubacks are never
+     * dropped from the shared queue. */
+    if (osMessageQueuePut(g_mqtt_service.ack_msg_queue, &mid, 0, 0) != osOK) {
+        return AICAM_ERROR;
+    }
+    return AICAM_OK;
+}
+
 /**
  * @brief Clear event flag for specific event
  * @param event_id Event ID to clear

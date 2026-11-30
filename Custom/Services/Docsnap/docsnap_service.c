@@ -290,18 +290,20 @@ static void docsnap_fire_capture(void)
     aicam_result_t r = system_service_capture_request(&req, &resp);
     docsnap_log_stack_watermark();
 
-    /* App 352 (A review, "上传失败不闪灯、保留图片且不重复抓拍"): the
-     * response image_id is empty unless THIS round actually produced a photo
-     * (system_service clears it at entry).  So:
-     *   - empty id  = nothing captured (busy / OTA / camera error): latch
-     *     NOT opened, the next valid detection retries;
-     *   - id + OK   = captured AND published (puback-matched): latch opens,
-     *     blink once (blink-on-send, Harry 2026-11-24);
-     *   - id + FAIL = captured but the upload failed (link down / puback
-     *     timeout): the photo is persisted by the coordinator (kept PENDING,
-     *     retransmitted without docsnap involvement) - latch STILL opens so
-     *     the same placement never re-captures (no duplicate photos), and
-     *     there is NO blink (a failed send must not report success). */
+    /* App 353 (A review, three-state outcome through the REAL coordinator
+     * chain): the response image_id is empty unless THIS round produced a
+     * photo that actually survived - system_service clears it at entry AND
+     * whenever the coordinator reports UCC_OUTCOME_LOST (not persisted, not
+     * delivered).  So:
+     *   - empty id  = nothing captured OR photo lost (busy / OTA / camera
+     *     error / persist failure): latch NOT opened, next detection retries;
+     *   - id + OK   = captured, persisted AND this photo's upload confirmed
+     *     (PUBACK of its own message id matched): latch opens, blink once
+     *     (blink-on-send, Harry 2026-11-24);
+     *   - id + FAIL = captured and persisted but upload unconfirmed (link
+     *     down / puback timeout): the coordinator keeps it PENDING and
+     *     retransmits without docsnap - latch STILL opens so the same
+     *     placement never re-captures, and there is NO blink. */
     if (resp.image_id[0] == '\0') {
         LOG_SVC_WARN("docsnap: capture failed %d - no photo this round, "
                      "latch not opened, next detection retries", r);

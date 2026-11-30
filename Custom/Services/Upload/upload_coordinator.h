@@ -58,10 +58,21 @@ service_state_t upload_coordinator_get_state(void);
  *        copied internally.
  *
  *        For mode==INSTANT, this call blocks until the upload completes (or
- *        fails into pending/), so caller can rely on AICAM_OK = "sent or
- *        queued for retry". For other modes it returns immediately after
+ *        fails into pending/) and @p outcome reports the real result:
+ *        AICAM_OK == CONFIRMED (this photo's PUBACK matched); a non-OK
+ *        return with outcome PENDING means the photo is persisted and will
+ *        be retransmitted; outcome LOST means neither persisted nor
+ *        delivered. For other modes it returns immediately after
  *        persisting.
  */
+/* App 353 (A review): three-state outcome for the docsnap blink/latch
+ * semantics.  docsnap maps these to: LOST -> no latch, no blink (nothing to
+ * keep); PENDING -> latch, no blink (photo persisted, coordinator will
+ * retransmit); CONFIRMED -> latch + blink (this photo's PUBACK matched). */
+#define UCC_OUTCOME_LOST       (-1)  /* not persisted and not delivered */
+#define UCC_OUTCOME_PENDING     0   /* persisted, upload unconfirmed */
+#define UCC_OUTCOME_CONFIRMED   1   /* current photo upload confirmed */
+
 aicam_result_t upload_coordinator_enqueue_capture(
     const uint8_t *jpeg_buffer,
     uint32_t jpeg_size,
@@ -71,7 +82,8 @@ aicam_result_t upload_coordinator_enqueue_capture(
     const mqtt_ai_result_t *ai_result,    /* may be NULL; for MQTT upload */
     const mqtt_image_metadata_t *meta_in, /* timestamp/trigger/size/etc */
     aicam_capture_trigger_t trigger,
-    wakeup_source_type_t wakeup_src);
+    wakeup_source_type_t wakeup_src,
+    int *outcome);                        /* optional out: UCC_OUTCOME_* */
 
 /* ==================== Queue Operations ==================== */
 

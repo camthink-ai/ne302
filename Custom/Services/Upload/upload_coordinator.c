@@ -57,6 +57,12 @@ static int uc_pop_acked_msg_id(int *mid, uint32_t wait_ms, void *ctx)
     return mqtt_service_get_acked_msg_id(mid, wait_ms) == AICAM_OK;
 }
 
+static int uc_requeue_acked_msg_id(int mid, void *ctx)
+{
+    (void)ctx;
+    return mqtt_service_requeue_acked_msg_id(mid) == AICAM_OK;
+}
+
 
 /* Verbose [UPLOAD] diagnostic logs. Default OFF - set to 1 to trace init,
  * space checks, enqueue/dispatch, network waits, and flush passes. Key
@@ -2569,8 +2575,10 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
             }
 
             int rc;
+            aicam_bool_t rc_is_msg_id = AICAM_FALSE;
             if (m.size < threshold) {
                 rc = mqtt_service_publish_image_with_ai(NULL, jpeg, m.size, &m, ai_ptr);
+                rc_is_msg_id = AICAM_TRUE;
             } else {
                 rc = mqtt_service_publish_image_chunked(NULL, jpeg, m.size, &m, ai_ptr, 100 * 1024);
             }
@@ -2579,10 +2587,24 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                  * MQTT puback so we know the broker actually received it.
                  * Without this, the last record of a flush pass can be lost
                  * when we sleep and tear down the network immediately after
-                 * publish. Dynamic timeout matches system_service Step 6. */
+                 * publish. Dynamic timeout matches system_service Step 6.
+                 * App 353 (A review): the confirmation must be the puback of
+                 * THIS record's message id - a mismatched ack may belong to
+                 * another concurrent upload task and is requeued, never
+                 * counted here. */
                 uint32_t puback_timeout = 5000 + (m.size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;
-                if (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK) {
+                int confirmed;
+                if (rc_is_msg_id) {
+                    confirmed = puback_match_keep(rc, puback_timeout,
+                                                  uc_now_uptime_ms,
+                                                  uc_pop_acked_msg_id,
+                                                  uc_requeue_acked_msg_id, NULL);
+                } else {
+                    confirmed =
+                        (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
+                }
+                if (confirmed) {
                     result = AICAM_OK;
                 } else {
                     result = AICAM_ERROR;   /* puback timeout → leave in pending for retry */
@@ -3407,8 +3429,12 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
             if (rc >= 0) {
                 uint32_t puback_timeout = 5000 + (jpeg_size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;
-                r = (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK)
-                    ? AICAM_OK : AICAM_ERROR;
+                /* App 353: single-image path confirms by THIS message id. */
+                int confirmed = (jpeg_size < threshold)
+                    ? puback_match_keep(rc, puback_timeout, uc_now_uptime_ms,
+                                        uc_pop_acked_msg_id, uc_requeue_acked_msg_id, NULL)
+                    : (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
+                r = confirmed ? AICAM_OK : AICAM_ERROR;
             }
         }
     } else if (g_up.cfg.upload_protocol == UPLOAD_PROTO_WEBHOOK) {
@@ -3454,8 +3480,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
     const mqtt_ai_result_t *ai_result,
     const mqtt_image_metadata_t *meta_in,
     aicam_capture_trigger_t trigger,
-    wakeup_source_type_t wakeup_src)
+    wakeup_source_type_t wakeup_src,
+    int *outcome)
 {
+    if (outcome) *outcome = UCC_OUTCOME_LOST;   /* default: nothing survives */
     if (!jpeg_buffer || jpeg_size == 0 || !meta_in) return AICAM_ERROR_INVALID_PARAM;
     if (!g_up.initialized) return AICAM_ERROR_NOT_INITIALIZED;
 
@@ -3611,7 +3639,9 @@ aicam_result_t upload_coordinator_enqueue_capture(
             /* INSTANT = 即拍即传: JPEG still in RAM - attempt direct upload. */
             if (mode == CAPTURE_MODE_INSTANT) {
                 UPLOAD_LOG("storage full - INSTANT fallback to direct publish\r\n");
-                return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                if (outcome) *outcome = (dr == AICAM_OK) ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_LOST;
+                return dr;
             }
             stop_reject_purge_sent(fs);
             return AICAM_ERROR_NO_MEMORY;
@@ -3621,6 +3651,7 @@ aicam_result_t upload_coordinator_enqueue_capture(
 
     /* LOCAL_ONLY → persist into local/, no upload. */
     if (mode == CAPTURE_MODE_LOCAL_ONLY) {
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     }
 
@@ -3640,8 +3671,14 @@ aicam_result_t upload_coordinator_enqueue_capture(
             if (r == AICAM_OK) {
                 upload_coordinator_kick();
             }
+            /* App 353 (A review): propagate the REAL outcome.  The record is
+             * persisted here, so a failure is PENDING (kept for retransmit),
+             * never LOST - docsnap must latch (no duplicate captures) but
+             * not blink (no fake success). */
+            if (outcome) *outcome = (r == AICAM_OK) ? UCC_OUTCOME_CONFIRMED
+                                                    : UCC_OUTCOME_PENDING;
+            return r;
         }
-        return AICAM_OK;
 
     case CAPTURE_MODE_BATCH: {
         uint32_t pending = count_state(fs, RECORD_STATE_PENDING);
@@ -3650,12 +3687,15 @@ aicam_result_t upload_coordinator_enqueue_capture(
         if (pending >= g_up.cfg.batch_count) {
             upload_coordinator_kick();
         }
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     }
     case CAPTURE_MODE_SCHEDULED:
         /* wake_scheduler handles flushing at configured minutes */
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     default:
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     }
 }

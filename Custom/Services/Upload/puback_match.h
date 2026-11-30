@@ -17,6 +17,7 @@
 #define PUBACK_MATCH_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,20 @@ extern "C" {
 int puback_match_wait(int msg_id, uint32_t timeout_ms,
                       uint64_t (*now_ms)(void),
                       int (*pop_ack)(int *mid, uint32_t wait_ms, void *ctx),
+                      void *ctx);
+
+/**
+ * @brief Same contract, but mismatched ids are handed back via @p requeue_ack
+ *        instead of being dropped (App 353, A review: the shared ack queue
+ *        may carry a confirmation that belongs to ANOTHER concurrent upload
+ *        task - it must stay available to its owner).
+ * @param requeue_ack put one mismatched id back so its owner can still pop
+ *                    it; return nonzero on success.  NULL = drop (legacy).
+ */
+int puback_match_keep(int msg_id, uint32_t timeout_ms,
+                      uint64_t (*now_ms)(void),
+                      int (*pop_ack)(int *mid, uint32_t wait_ms, void *ctx),
+                      int (*requeue_ack)(int mid, void *ctx),
                       void *ctx);
 
 #ifdef __cplusplus

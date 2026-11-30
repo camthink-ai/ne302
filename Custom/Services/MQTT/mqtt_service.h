@@ -380,6 +380,13 @@ aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bo
 aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_ms);
 
 /**
+ * @brief Put a previously popped acked message id back on the ack queue.
+ *        Used by PUBACK matchers: an id that belongs to another upload
+ *        task must stay available to that task (App 353).
+ */
+aicam_result_t mqtt_service_requeue_acked_msg_id(int mid);
+
+/**
  * @brief Clear event flag for specific event
  * @param event_id Event ID to clear
  * @return aicam_result_t Operation result

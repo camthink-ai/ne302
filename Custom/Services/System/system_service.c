@@ -110,6 +110,12 @@ static int sys_pop_acked_msg_id(int *mid, uint32_t wait_ms, void *ctx)
     (void)ctx;
     return mqtt_service_get_acked_msg_id(mid, wait_ms) == AICAM_OK;
 }
+
+static int sys_requeue_acked_msg_id(int mid, void *ctx)
+{
+    (void)ctx;
+    return mqtt_service_requeue_acked_msg_id(mid) == AICAM_OK;
+}
 static const system_capture_request_t g_capture_defaults = {
     .enable_ai = AICAM_TRUE,
     .chunk_size = 0,
@@ -3951,12 +3957,22 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         }
 
         wakeup_source_type_t ws = system_service_get_wakeup_source_type();
+        int coord_outcome = UCC_OUTCOME_LOST;
         aicam_result_t coord_ret = upload_coordinator_enqueue_capture(
             jpeg_buffer, (uint32_t)jpeg_size,
             inf_jpeg, inf_jpeg_size,
             ai_json,
             ai_result_ptr,
-            &metadata, trigger_type, ws);
+            &metadata, trigger_type, ws, &coord_outcome);
+        if (coord_outcome == UCC_OUTCOME_LOST) {
+            /* App 353 three-state (A review): a photo that was neither
+             * persisted nor delivered does not exist for the caller - clear
+             * the id so docsnap treats this round as "nothing captured"
+             * (latch not opened, no blink, next detection retries). */
+            LOG_SVC_ERROR("capture: coordinator outcome LOST (%d) - id invalidated",
+                          (int)coord_ret);
+            g_system_last_capture_image_id[0] = '\0';
+        }
 
         /* Free inference JPEG (owned by quick_snapshot/jpegc - use camera free) */
         if (inf_jpeg) {
@@ -4429,9 +4445,10 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
          * delivery spec 720p never hits it). */
         int confirm_ok;
         if (published_msg_id > 0) {
-            confirm_ok = puback_match_wait(published_msg_id, puback_timeout,
+            confirm_ok = puback_match_keep(published_msg_id, puback_timeout,
                                            sys_now_uptime_ms,
-                                           sys_pop_acked_msg_id, NULL);
+                                           sys_pop_acked_msg_id,
+                                           sys_requeue_acked_msg_id, NULL);
             if (!confirm_ok) {
                 LOG_SVC_ERROR("[TIMING] Step 6 FAILED: no PUBACK for msg_id=%d within %u ms",
                               published_msg_id, puback_timeout);
