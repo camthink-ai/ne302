@@ -3529,12 +3529,18 @@ int mqtt_service_publish_image_with_ai(const char *topic,
     LOG_SVC_INFO("Publishing image with AI result (size: %u, base64: %d, json: %u)",
                 image_size, encoded_len, (uint32_t)strlen(json_str));
 
-    
     // Publish
-    int result = mqtt_service_publish_json(publish_topic, json_str, g_mqtt_service.config.data_report_qos, 0);
-    
+    /* Delivery guarantee (2026-11-24): photo uploads must go out at QoS>=1
+     * regardless of data_report_qos (a stale web form save can silently
+     * reset it to 0, stripping PUBACK-based delivery evidence). */
+    int photo_qos = g_mqtt_service.config.data_report_qos;
+    if (photo_qos < 1) {
+        photo_qos = 1;
+    }
+    int result = mqtt_service_publish_json(publish_topic, json_str, photo_qos, 0);
+
     buffer_free(json_str);
-    
+
     return result;
 }
 
@@ -3607,6 +3613,11 @@ int mqtt_service_publish_ai_result(const char *topic,
     // Use default QoS if not specified
     if (qos < 0) {
         qos = g_mqtt_service.config.data_report_qos;
+        /* Same delivery guarantee as publish_image_with_ai: metadata-only
+         * capture uploads also floor at QoS 1. */
+        if (qos < 1) {
+            qos = 1;
+        }
     }
     
     // Use default topic if not specified
@@ -3705,7 +3716,13 @@ int mqtt_service_publish_image_chunked(const char *topic,
     }
     
     // Publish header
-    int result = mqtt_service_publish_json(publish_topic, header_str, g_mqtt_service.config.data_report_qos, 0);
+    /* Delivery guarantee: chunked photo headers floor at QoS 1, same as
+     * publish_image_with_ai (data_report_qos can be reset to 0 via web). */
+    int photo_qos = g_mqtt_service.config.data_report_qos;
+    if (photo_qos < 1) {
+        photo_qos = 1;
+    }
+    int result = mqtt_service_publish_json(publish_topic, header_str, photo_qos, 0);
     buffer_free(header_str);
     
     if (result < 0) {
