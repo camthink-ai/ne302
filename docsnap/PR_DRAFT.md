@@ -48,10 +48,12 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   directly.
 - **Blink on publish success (A final product ruling, rev H)**: the LED
   blinks once when the current photo's MQTT publish API returns success —
-  no broker PUBACK wait, no NeoMind ACK wait, and never delayed behind a
-  confirmation window (foreground confirm is bounded at 300 ms; a slow or
-  lost PUBACK only affects the coordinator's internal SENT bookkeeping and
-  retransmit). Reliable upload, anti-duplicate-capture and blinking are
+  no broker PUBACK wait and no NeoMind ACK wait (a PUBACK is no longer a
+  condition for blinking). Declared limitation: the normal persisted path
+  still synchronously waits up to a 300 ms confirmation window before the
+  blink executes, and the direct-publish paths keep their original longer
+  waits; a slow or lost PUBACK only affects the coordinator's internal
+  SENT bookkeeping and retransmit cadence. Reliable upload, anti-duplicate-capture and blinking are
   three decoupled responsibilities; background retransmits never blink.
 - **MQTT robustness (347–351 lineage)**: `ms_network_t` magic guard
   (mitigation for an out-of-bounds writer that corrupted slab-pool lock
