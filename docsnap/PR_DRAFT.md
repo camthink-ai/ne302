@@ -37,14 +37,20 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   (`wait_for_event`, `get_acked_msg_id`) no longer fakes success when
   `data_report_qos` reads 0 — records cannot be marked SENT without a real
   PUBACK.
-- **Upload-failure semantics**: when the upload of a captured photo fails
-  (link down, puback timeout) the photo is kept pending and retransmitted
-  by the coordinator, the placement latch still opens (the same placement
-  is never re-captured — no duplicate photos), and the LED does **not**
-  blink (a failed send never reports success).
+- **Upload-failure semantics (three-state outcome)**: `enqueue_capture`
+  reports the real outcome through the coordinator chain — CONFIRMED
+  (published, own-id PUBACK matched), PENDING (persisted, upload
+  unconfirmed → kept and retransmitted, latch opens so the same placement
+  is never re-captured, LED does **not** blink), LOST (not persisted and
+  not delivered → nothing is reported, next detection retries). The
+  INSTANT path propagates `upload_one_record`'s real return value instead
+  of an unconditional success; the storage-full direct-publish fallback is
+  matched the same way.
 - **Per-message PUBACK matching**: a photo is confirmed sent only when the
-  broker acks **its own** message id (`puback_match` unit); stale pubacks
-  of older publishes are dropped and never confirm a newer photo.
+  broker acks **its own** message id (`puback_match` unit); mismatched
+  pubacks are handed back to the shared ack queue (`mqtt_service_requeue_acked_msg_id`)
+  so a confirmation belonging to another concurrent upload task is never
+  dropped, and they never confirm a newer photo.
 - **MQTT robustness (347–351 lineage)**: `ms_network_t` magic guard
   (mitigation for an out-of-bounds writer that corrupted slab-pool lock
   fields; *mitigation only — see limitations*), cooperative MQTT stop with
@@ -68,6 +74,14 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
   reproduces the deployed package with only 464 differing bytes
   (build timestamps, packer signature consequences, 1 byte in an IRQ
   vector) — source↔artifact correspondence verified.
+- Host test suites (353): docsnap T1–T16 (upload-failure semantics,
+  camera-failure retry), puback T17a–h (exact/stale/timeout/invalid +
+  keep variants), coordinator T18–T23 — the **real `upload_coordinator.c`**
+  is compiled and driven on the host (no mocked return values): confirmed
+  → OK/CONFIRMED with the record moved to SENT; unconfirmed → non-OK/
+  PENDING with the record kept for retransmit; persist+direct failure →
+  LOST; foreign puback requeued and still poppable by its owner; BATCH
+  persists as PENDING.
 
 ## Known limitations
 
@@ -85,13 +99,16 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
 
 SWD dual-slot flashing (APP1=0x70100000, APP2=0x70500000) with OTA-table
 erase for self-heal rebuild; `docsnap/ACCEPTANCE.md` §0 runbook. Host test
-suite (`docsnap/test_docsnap_host.c`, 14 suites incl. the T14 never-jam
-regression) passes.
+suites (`docsnap/test_docsnap_host.c` T1–T16 incl. the T14 never-jam
+regression, `docsnap/test_puback_match_host.c` T17a–h,
+`docsnap/test_coord_outcome_host.c` T18–T23 over the real coordinator)
+pass.
 
-**Version**: 4.3.1.352 (fix commits `7602388e` qos confirmation closure,
-`4bbb751a` upload-failure semantics + per-message puback; branch tip
-`4bbb751a`).
+**Version**: 4.3.1.353 (fix commits `7602388e` qos confirmation closure,
+`4bbb751a` upload-failure semantics + per-message puback,
+`ce7cfc3f` three-state outcome through the real coordinator + no-drop
+puback requeue; tests `ff6eba7c`; branch tip `ff6eba7c`).
 
 **Deployment status**: the device fleet baseline runs 4.3.1.350 (six-day
-soak); 4.3.1.352 is built, host-tested and submitted as the code-final
+soak); 4.3.1.353 is built, host-tested and submitted as the code-final
 candidate — device flashing is a separate, individually authorized step.
