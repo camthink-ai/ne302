@@ -2448,12 +2448,13 @@ aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bo
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
-    if(g_mqtt_service.config.data_report_qos == 0){
-        //if qos is 0, just wait for timeout
-        osDelay(2000);
-        return AICAM_OK;
-    }
-    
+    /* No data_report_qos==0 shortcut here: every caller waiting on
+     * MQTT_EVENT_PUBLISHED confirms a photo/metadata publish, and those are
+     * floored at QoS 1 (see the publish paths below), so a real PUBACK event
+     * fires.  The old 2s-delay fake success let a record be marked SENT
+     * without broker receipt - the exact gap the 350 clamp must not leave
+     * open on the confirmation side. */
+
     // Convert event_id(s) to flags
     uint32_t flags = 0;
     if (event_id == MQTT_EVENT_ANY) {
@@ -2499,12 +2500,10 @@ aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_m
     if (!g_mqtt_service.initialized || !g_mqtt_service.ack_msg_queue) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    /* QoS 0 has no puback — publish success IS the ack. Return a sentinel
-     * so callers know to treat all pending publishes as confirmed. */
-    if (g_mqtt_service.config.data_report_qos == 0) {
-        *out_msg_id = -1;
-        return AICAM_OK;
-    }
+    /* No data_report_qos==0 sentinel: photo publishes are floored at QoS 1,
+     * so real puback message ids arrive on ack_msg_queue.  The old sentinel
+     * ("treat all pending publishes as confirmed") would defeat the clamp on
+     * the confirmation side. */
     int mid = 0;
     osStatus_t st = osMessageQueueGet(g_mqtt_service.ack_msg_queue, &mid, NULL, timeout_ms);
     if (st != osOK) {
@@ -3780,7 +3779,9 @@ int mqtt_service_publish_image_chunked(const char *topic,
         }
         
         // Publish chunk
-        result = mqtt_service_publish_json(publish_topic, chunk_str, g_mqtt_service.config.data_report_qos, 0);
+        /* Delivery guarantee: chunked photo data chunks floor at QoS 1, same
+         * as the header publish above (data_report_qos can be reset via web). */
+        result = mqtt_service_publish_json(publish_topic, chunk_str, photo_qos, 0);
         buffer_free(chunk_str);
         
         if (result < 0) {
