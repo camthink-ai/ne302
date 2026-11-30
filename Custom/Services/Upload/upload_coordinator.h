@@ -68,7 +68,15 @@ service_state_t upload_coordinator_get_state(void);
 /* App 353 (A review): three-state outcome for the docsnap blink/latch
  * semantics.  docsnap maps these to: LOST -> no latch, no blink (nothing to
  * keep); PENDING -> latch, no blink (photo persisted, coordinator will
- * retransmit); CONFIRMED -> latch + blink (this photo's PUBACK matched). */
+ * retransmit); CONFIRMED -> latch + blink (this photo's PUBACK matched).
+ * App 354 (A review P0-01/P0-02): EVERY enqueue exit maps @p outcome -
+ * including the four direct-publish fast paths (storage NONE, storage-full
+ * STOP, count-cap fallbacks), where nothing is persisted so a failed direct
+ * publish is LOST.  The outcome travels verbatim in
+ * system_capture_response_t.upload_outcome for docsnap to switch on.
+ * Boundary (A constraint): per-message PUBACK matching applies to
+ * SINGLE-image publishes; the chunked path keeps the legacy PUBLISHED-event
+ * wait (unchanged scope). */
 #define UCC_OUTCOME_LOST       (-1)  /* not persisted and not delivered */
 #define UCC_OUTCOME_PENDING     0   /* persisted, upload unconfirmed */
 #define UCC_OUTCOME_CONFIRMED   1   /* current photo upload confirmed */

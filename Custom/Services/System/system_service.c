@@ -96,6 +96,12 @@ extern char g_system_last_capture_image_id[80];
 
  static struct system_service_context_s g_system_service_ctx = {0};
 static volatile aicam_bool_t g_capture_in_progress = AICAM_FALSE;
+/* App 354 (P0-02): the REAL upload outcome of the last capture (UCC_OUTCOME_*),
+ * consumed by docsnap directly instead of inferring it from
+ * (image_id != empty) + (return == AICAM_OK).  Single capture guard makes
+ * the module-static race-free.  Reset to LOST on every request entry, set by
+ * the upload path that actually handled the photo. */
+static int g_system_last_capture_outcome = UCC_OUTCOME_LOST;
 static volatile aicam_bool_t g_fast_fail_mqtt_policy = AICAM_FALSE;
 
 /* puback_match callbacks (App 352): pop acked message ids from the MQTT
@@ -115,6 +121,13 @@ static int sys_requeue_acked_msg_id(int mid, void *ctx)
 {
     (void)ctx;
     return mqtt_service_requeue_acked_msg_id(mid) == AICAM_OK;
+}
+
+/* App 354 (P0-03): cooperative backoff between mismatch rescans. */
+static void sys_rescan_backoff_ms(uint32_t ms, void *ctx)
+{
+    (void)ctx;
+    osDelay(ms);
 }
 static const system_capture_request_t g_capture_defaults = {
     .enable_ai = AICAM_TRUE,
@@ -3563,9 +3576,20 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
 
     g_fast_fail_mqtt_policy = resolved.fast_fail_mqtt;
 
+    /* Defensive init: before this request produces anything, a caller that
+     * inspects the response must see "no photo, nothing survived" (App 354
+     * P0-02 - the early rejects below never fill the response otherwise). */
+    if (response) {
+        response->result = AICAM_ERROR;
+        response->duration_ms = 0;
+        response->image_id[0] = '\0';
+        response->upload_outcome = UCC_OUTCOME_LOST;
+    }
+
     /* See capture_and_upload_mqtt entry: the response id must be empty
      * unless THIS request produced a photo (docsnap latch semantics). */
     g_system_last_capture_image_id[0] = '\0';
+    g_system_last_capture_outcome = UCC_OUTCOME_LOST;
 
     uint64_t start_ms = rtc_get_uptime_ms();
     aicam_result_t ret = system_service_capture_and_upload_mqtt(
@@ -3583,6 +3607,7 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
         strncpy(response->image_id, g_system_last_capture_image_id,
                 sizeof(response->image_id) - 1);
         response->image_id[sizeof(response->image_id) - 1] = '\0';
+        response->upload_outcome = g_system_last_capture_outcome;
     }
 
     return ret;
@@ -3800,6 +3825,7 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
      * was captured" (docsnap latch semantics, App 352).  A stale id from
      * an earlier capture must never look like a fresh photo. */
     g_system_last_capture_image_id[0] = '\0';
+    g_system_last_capture_outcome = UCC_OUTCOME_LOST;
     g_capture_in_progress = AICAM_TRUE;
 
     if (!g_system_service_ctx.is_initialized || !g_system_service_ctx.controller) {
@@ -3973,6 +3999,10 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                           (int)coord_ret);
             g_system_last_capture_image_id[0] = '\0';
         }
+        /* App 354 (P0-02): hand the coordinator's three-state result to the
+         * caller verbatim - docsnap switches on it (blink / no-blink /
+         * retry) instead of inferring from (id, return value). */
+        g_system_last_capture_outcome = coord_outcome;
 
         /* Free inference JPEG (owned by quick_snapshot/jpegc - use camera free) */
         if (inf_jpeg) {
@@ -4448,7 +4478,8 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
             confirm_ok = puback_match_keep(published_msg_id, puback_timeout,
                                            sys_now_uptime_ms,
                                            sys_pop_acked_msg_id,
-                                           sys_requeue_acked_msg_id, NULL);
+                                           sys_requeue_acked_msg_id,
+                                           sys_rescan_backoff_ms, NULL);
             if (!confirm_ok) {
                 LOG_SVC_ERROR("[TIMING] Step 6 FAILED: no PUBACK for msg_id=%d within %u ms",
                               published_msg_id, puback_timeout);

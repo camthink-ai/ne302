@@ -310,25 +310,46 @@ static void docsnap_fire_capture(void)
         return;
     }
 
-    strncpy(slot->image_id, resp.image_id, sizeof(slot->image_id) - 1);
-    slot->image_id[sizeof(slot->image_id) - 1] = '\0';
-    /* Blink-on-send (Harry 2026-11-24): a successfully published photo has
-     * nothing left to wait for, so the slot is consumed immediately; a late
-     * ack still dedupes (logged as duplicate).  This also removes the old
-     * jam: with acks never arriving, 4 un-consumed slots used to block every
-     * new capture forever ("inflight table full"). */
-    slot->consumed = AICAM_TRUE;
-    g_docsnap.state = DOCSNAP_ST_PLACED;   /* latch: one capture per placement */
-    g_docsnap.abs_count = 0;
-
-    if (r == AICAM_OK) {
-        LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %lu ms)",
-                     slot->image_id, (unsigned long)resp.duration_ms);
-        docsnap_soft_blink();
-    } else {
-        LOG_SVC_WARN("docsnap: captured id=%s -> PLACED (upload failed %d - "
-                     "photo kept PENDING, no blink, no re-capture)",
-                     slot->image_id, (int)r);
+    /* App 354 (A review P0-02): docsnap consumes the REAL three-state
+     * outcome - no more inferring upload status from
+     * (image_id != empty) + (return == AICAM_OK).  Outcome table (A review):
+     *   LOST      -> photo did not survive: latch NOT opened, no blink,
+     *                the next valid detection retries (same as no photo);
+     *   PENDING   -> photo persisted but unconfirmed: latch opens (the same
+     *                placement is never re-captured), NO blink, the
+     *                coordinator retransmits without docsnap;
+     *   CONFIRMED -> published and this photo's own message id puback-
+     *                matched: latch opens, blink once (blink-on-send,
+     *                Harry 2026-11-24). */
+    switch (resp.upload_outcome) {
+    case UCC_OUTCOME_PENDING:
+    case UCC_OUTCOME_CONFIRMED: {
+        strncpy(slot->image_id, resp.image_id, sizeof(slot->image_id) - 1);
+        slot->image_id[sizeof(slot->image_id) - 1] = '\0';
+        /* Blink-on-send (Harry 2026-11-24): a successfully published photo
+         * has nothing left to wait for, so the slot is consumed immediately;
+         * a late ack still dedupes (logged as duplicate).  This also removes
+         * the old jam: with acks never arriving, 4 un-consumed slots used to
+         * block every new capture forever ("inflight table full"). */
+        slot->consumed = AICAM_TRUE;
+        g_docsnap.state = DOCSNAP_ST_PLACED; /* latch: one capture per placement */
+        g_docsnap.abs_count = 0;
+        if (resp.upload_outcome == UCC_OUTCOME_CONFIRMED) {
+            LOG_SVC_INFO("docsnap: captured id=%s -> PLACED (capture+upload %lu ms)",
+                         slot->image_id, (unsigned long)resp.duration_ms);
+            docsnap_soft_blink();
+        } else {
+            LOG_SVC_WARN("docsnap: captured id=%s -> PLACED (upload PENDING - "
+                         "photo kept for retransmit, no blink, no re-capture)",
+                         slot->image_id);
+        }
+        break;
+    }
+    default: /* UCC_OUTCOME_LOST (defensive: id normally cleared upstream) */
+        LOG_SVC_ERROR("docsnap: captured id=%s but outcome LOST (%d) - photo "
+                      "did not survive, latch not opened, next detection retries",
+                      resp.image_id, (int)r);
+        break;
     }
 }
 

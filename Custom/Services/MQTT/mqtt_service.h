@@ -383,6 +383,15 @@ aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_m
  * @brief Put a previously popped acked message id back on the ack queue.
  *        Used by PUBACK matchers: an id that belongs to another upload
  *        task must stay available to that task (App 353).
+ *
+ *        App 354 (A review P0-04, ownership discipline): EVERY consumer of
+ *        the ack queue must follow the same rule - pop one id, keep it only
+ *        if it matches a message THIS caller published, otherwise requeue it
+ *        (this API) and back off briefly (puback_match.h) before the next
+ *        pop.  Foreground capture and background flush then alternate on the
+ *        shared queue without stealing or dropping each other's
+ *        confirmations.  Applies to single-image publishes; the chunked path
+ *        keeps the legacy PUBLISHED-event wait.
  */
 aicam_result_t mqtt_service_requeue_acked_msg_id(int mid);
 

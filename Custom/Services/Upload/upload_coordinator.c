@@ -63,6 +63,15 @@ static int uc_requeue_acked_msg_id(int mid, void *ctx)
     return mqtt_service_requeue_acked_msg_id(mid) == AICAM_OK;
 }
 
+/* App 354 (P0-03): cooperative backoff between mismatch rescans so the
+ * foreground capture and the background flush alternate on the shared ack
+ * queue instead of busy-looping on each other's ids. */
+static void uc_rescan_backoff_ms(uint32_t ms, void *ctx)
+{
+    (void)ctx;
+    osDelay(ms);
+}
+
 
 /* Verbose [UPLOAD] diagnostic logs. Default OFF - set to 1 to trace init,
  * space checks, enqueue/dispatch, network waits, and flush passes. Key
@@ -2599,7 +2608,8 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                     confirmed = puback_match_keep(rc, puback_timeout,
                                                   uc_now_uptime_ms,
                                                   uc_pop_acked_msg_id,
-                                                  uc_requeue_acked_msg_id, NULL);
+                                                  uc_requeue_acked_msg_id,
+                                                  uc_rescan_backoff_ms, NULL);
                 } else {
                     confirmed =
                         (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
@@ -2766,6 +2776,19 @@ static bool record_self_heal_if_missing(FS_Type_t fs, const char *id)
     return true;
 }
 
+/* App 354 (P0-04): a popped ack that matches no in-flight window entry
+ * belongs to another scanner (foreground capture, metadata confirm path).
+ * Hand it back so its owner can still pop it, and back off briefly so two
+ * scanners alternate instead of re-popping each other's ids in a tight
+ * loop - ownership is never transferred, nothing is dropped. */
+static void flush_requeue_unmatched(int am, int matched)
+{
+    if (!matched && am > 0) {
+        (void)mqtt_service_requeue_acked_msg_id(am);
+        osDelay(PUBACK_RESCAN_BACKOFF_MS);
+    }
+}
+
 static void do_flush_pass(void)
 {
     if (g_up.active_fs == FS_MAX) return;
@@ -2837,10 +2860,15 @@ static void do_flush_pass(void)
                 if (pr == AICAM_OK) {
                     /* App 352 (A review): the record is SENT only when the
                      * puback for ITS message id arrives - a stale puback of
-                     * an older publish must not confirm it. */
-                    if (mid > 0 && puback_match_wait(mid, FLUSH_ACK_TIMEOUT_MS,
+                     * an older publish must not confirm it.
+                     * App 354 (P0-04): mismatched ids are requeued with
+                     * rescan backoff, never dropped - the foreground capture
+                     * may own one of them. */
+                    if (mid > 0 && puback_match_keep(mid, FLUSH_ACK_TIMEOUT_MS,
                                                      uc_now_uptime_ms,
-                                                     uc_pop_acked_msg_id, NULL)) {
+                                                     uc_pop_acked_msg_id,
+                                                     uc_requeue_acked_msg_id,
+                                                     uc_rescan_backoff_ms, NULL)) {
                         (void)move_record(fs, ids[i], RECORD_STATE_PENDING, RECORD_STATE_SENT);
                         ctx.successes++;
                     } else { record_mark_failed(fs, ids[i], "ack_timeout"); ctx.failures++; }
@@ -2875,7 +2903,9 @@ static void do_flush_pass(void)
                 int am = 0;
                 aicam_result_t ar = mqtt_service_get_acked_msg_id(&am, FLUSH_ACK_TIMEOUT_MS);
                 if (ar == AICAM_OK) {
+                    int matched = 0;
                     if (am == -1) {  /* QoS 0: all in-flight confirmed */
+                        matched = 1;
                         for (uint32_t s = 0; s < window; s++) {
                             if (inf[s].used) {
                                 (void)move_record(fs, inf[s].id, RECORD_STATE_PENDING, RECORD_STATE_SENT);
@@ -2887,10 +2917,13 @@ static void do_flush_pass(void)
                             if (inf[s].used && inf[s].msg_id == am) {
                                 (void)move_record(fs, inf[s].id, RECORD_STATE_PENDING, RECORD_STATE_SENT);
                                 ctx.successes++; inf[s].used = 0; inflight--;
+                                matched = 1;
                                 break;
                             }
                         }
                     }
+                    /* App 354 (P0-04): not ours to keep - hand it back. */
+                    flush_requeue_unmatched(am, matched);
                 } else if (dlup) {
                     /* Budget exhausted - bounded drain (one more ack window) for
                      * acks that already arrived, then fail the rest so the retry
@@ -2900,8 +2933,10 @@ static void do_flush_pass(void)
                         uint64_t now = rtc_get_uptime_ms();
                         if (now >= ddl) break;
                         int am2 = 0;
+                        int matched2 = 0;
                         if (mqtt_service_get_acked_msg_id(&am2, (uint32_t)(ddl - now)) != AICAM_OK) break;
                         if (am2 == -1) {
+                            matched2 = 1;
                             for (uint32_t s = 0; s < window; s++) {
                                 if (inf[s].used) {
                                     (void)move_record(fs, inf[s].id, RECORD_STATE_PENDING, RECORD_STATE_SENT);
@@ -2913,10 +2948,13 @@ static void do_flush_pass(void)
                                 if (inf[s].used && inf[s].msg_id == am2) {
                                     (void)move_record(fs, inf[s].id, RECORD_STATE_PENDING, RECORD_STATE_SENT);
                                     ctx.successes++; inf[s].used = 0; inflight--;
+                                    matched2 = 1;
                                     break;
                                 }
                             }
                         }
+                        /* App 354 (P0-04): same ownership rule while draining. */
+                        flush_requeue_unmatched(am2, matched2);
                     }
                     for (uint32_t s = 0; s < window; s++) {
                         if (inf[s].used) {
@@ -3429,10 +3467,15 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
             if (rc >= 0) {
                 uint32_t puback_timeout = 5000 + (jpeg_size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;
-                /* App 353: single-image path confirms by THIS message id. */
+                /* App 353: single-image path confirms by THIS message id.
+                 * App 354 (scope note): per-message puback matching applies
+                 * to SINGLE-image publishes; the chunked path keeps the
+                 * legacy PUBLISHED-event wait (its confirm unit is the whole
+                 * message sequence, not one broker ack). */
                 int confirmed = (jpeg_size < threshold)
                     ? puback_match_keep(rc, puback_timeout, uc_now_uptime_ms,
-                                        uc_pop_acked_msg_id, uc_requeue_acked_msg_id, NULL)
+                                        uc_pop_acked_msg_id, uc_requeue_acked_msg_id,
+                                        uc_rescan_backoff_ms, NULL)
                     : (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
                 r = confirmed ? AICAM_OK : AICAM_ERROR;
             }
@@ -3500,9 +3543,13 @@ aicam_result_t upload_coordinator_enqueue_capture(
     auto_storage_track();
     FS_Type_t fs = g_up.active_fs;
 
-    /* INSTANT + storage=NONE → in-memory upload only, no persistence needed. */
+    /* INSTANT + storage=NONE → in-memory upload only, no persistence needed.
+     * App 354 (P0-01): propagate the real outcome - nothing is persisted on
+     * this path, so a failed direct publish means the photo is LOST. */
     if (mode == CAPTURE_MODE_INSTANT && g_up.cfg.storage == CAPTURE_STORE_NONE) {
-        return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+        aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+        if (outcome) *outcome = (dr == AICAM_OK) ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_LOST;
+        return dr;
     }
 
     /* All persistent modes (LOCAL_ONLY / BATCH / SCHEDULED / INSTANT-with-storage)
@@ -3561,7 +3608,9 @@ aicam_result_t upload_coordinator_enqueue_capture(
         if (g_up.storage_full) {
             if (mode == CAPTURE_MODE_INSTANT) {
                 UPLOAD_LOG("storage_full + STOP - INSTANT fast-path, direct publish\r\n");
-                return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                if (outcome) *outcome = (dr == AICAM_OK) ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_LOST;
+                return dr;
             }
             stop_reject_purge_sent(fs);
             return AICAM_ERROR_NO_MEMORY;
@@ -3596,7 +3645,9 @@ aicam_result_t upload_coordinator_enqueue_capture(
                     LOG_SVC_ERROR("upload: count cap cleanup failed");
                     storage_full_set(AICAM_TRUE);
                     if (mode == CAPTURE_MODE_INSTANT) {
-                        return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                        aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                        if (outcome) *outcome = (dr == AICAM_OK) ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_LOST;
+                        return dr;
                     }
                     return AICAM_ERROR_NO_MEMORY;
                 }
@@ -3606,7 +3657,9 @@ aicam_result_t upload_coordinator_enqueue_capture(
                 /* INSTANT = 即拍即传: JPEG still in RAM - upload direct
                  * even when count cap is reached and policy is STOP. */
                 if (mode == CAPTURE_MODE_INSTANT) {
-                    return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                    aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                    if (outcome) *outcome = (dr == AICAM_OK) ? UCC_OUTCOME_CONFIRMED : UCC_OUTCOME_LOST;
+                    return dr;
                 }
                 stop_reject_purge_sent(fs);
                 return AICAM_ERROR_NO_MEMORY;

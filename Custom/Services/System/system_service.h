@@ -665,6 +665,18 @@ typedef struct {
     aicam_result_t result;
     uint64_t duration_ms;
     char image_id[80];   ///< generated image id (docsnap ack matching; empty on failure)
+    /**
+     * App 354 (A review P0-02): the REAL upload outcome of the coordinator
+     * chain, UCC_OUTCOME_CONFIRMED / UCC_OUTCOME_PENDING / UCC_OUTCOME_LOST
+     * (upload_coordinator.h).  Callers (docsnap) switch on THIS field to
+     * decide blink / latch instead of inferring from
+     * (image_id != empty) + (result == AICAM_OK):
+     *   LOST      = nothing captured, or the photo was neither persisted
+     *               nor delivered -> nothing survived this round;
+     *   PENDING   = photo persisted, upload unconfirmed (kept for retransmit);
+     *   CONFIRMED = photo published and its own message id puback-matched.
+     */
+    int upload_outcome;
 } system_capture_response_t;
 
 /**

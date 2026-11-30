@@ -46,14 +46,33 @@ int puback_match_wait(int msg_id, uint32_t timeout_ms,
  *        instead of being dropped (App 353, A review: the shared ack queue
  *        may carry a confirmation that belongs to ANOTHER concurrent upload
  *        task - it must stay available to its owner).
+ *
+ *        App 354 (A review P0-03/P0-04): after handing a mismatched id back,
+ *        the caller sleeps @p sleep_ms(PUBACK_RESCAN_BACKOFF_MS) before the
+ *        next pop, so two concurrent scanners (foreground capture, background
+ *        flush) alternate instead of re-popping each other's acks in a tight
+ *        CPU-bound loop.  A failed requeue is retried a bounded number of
+ *        times; ownership is never transferred - the ack always stays
+ *        poppable by its real owner.
+ *
  * @param requeue_ack put one mismatched id back so its owner can still pop
  *                    it; return nonzero on success.  NULL = drop (legacy).
+ * @param sleep_ms    cooperative backoff between rescans (bounded CPU);
+ *                    NULL = no backoff (legacy single-scanner callers).
  */
 int puback_match_keep(int msg_id, uint32_t timeout_ms,
                       uint64_t (*now_ms)(void),
                       int (*pop_ack)(int *mid, uint32_t wait_ms, void *ctx),
                       int (*requeue_ack)(int mid, void *ctx),
+                      void (*sleep_ms)(uint32_t ms, void *ctx),
                       void *ctx);
+
+/* Backoff between mismatch rescans (App 354 P0-03): long enough to let a
+ * concurrent scanner drain its own ids, short enough to stay inside a
+ * seconds-scale puback budget.  Retries bound a failing requeue so the
+ * waiting stays bounded there too. */
+#define PUBACK_RESCAN_BACKOFF_MS   (20u)
+#define PUBACK_REQUEUE_RETRIES     (3u)
 
 #ifdef __cplusplus
 }
