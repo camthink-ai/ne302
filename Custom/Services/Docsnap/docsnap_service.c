@@ -36,6 +36,7 @@
 #include "docsnap_service.h"
 #include "system_service.h"
 #include "device_service.h"
+#include "Services/Video/video_stream_hub.h"
 #include "json_config_mgr.h"
 #include "upload_coordinator.h"
 #include "common_utils.h"
@@ -95,6 +96,7 @@ typedef struct {
     uint8_t ack_count;
     volatile aicam_bool_t degraded;   /* upload path cannot deliver JPEG */
     volatile aicam_bool_t worker_alive; /* worker sets FALSE just before returning */
+    volatile video_hub_subscriber_id_t hub_sub; /* holds the AI pipeline running */
 } docsnap_ctx_t;
 
 static docsnap_ctx_t g_docsnap = {0};
@@ -260,6 +262,18 @@ static void docsnap_log_stack_watermark(void)
 }
 
 static void docsnap_check_upload_path(void); /* forward: defined below */
+
+/* Hub frame sink for the docsnap subscription: like ai_telemetry, we hold a
+ * subscription only to keep the AI pipeline running (the hub starts/stops the
+ * pipeline by subscriber refcount); detection arrives via the AI result
+ * callback, the video frame itself is discarded. */
+static aicam_result_t docsnap_hub_frame_cb(const video_hub_frame_t *frame,
+                                           void *user_data)
+{
+    (void)frame;
+    (void)user_data;
+    return AICAM_OK;
+}
 
 static void docsnap_fire_capture(void)
 {
@@ -559,6 +573,8 @@ aicam_result_t docsnap_service_init(void *config)
     memset(&g_docsnap, 0, sizeof(g_docsnap));
     g_docsnap.svc_state = SERVICE_STATE_UNINITIALIZED;
     g_docsnap.state = DOCSNAP_ST_ARMED;
+    /* 0 is a VALID hub subscriber id - memset must not stand in for INVALID */
+    g_docsnap.hub_sub = VIDEO_HUB_INVALID_SUBSCRIBER_ID;
 
     g_docsnap.ev = osEventFlagsNew(NULL);
     g_docsnap.mtx = osMutexNew(NULL);
@@ -627,6 +643,22 @@ aicam_result_t docsnap_service_start(void)
     g_docsnap.svc_state = SERVICE_STATE_RUNNING;
     /* re-evaluated on every start: config may have changed across a stop */
     docsnap_check_upload_path();
+    /* Upstream review P1: hold our own hub subscription while running. With
+     * telemetry disabled (the default) and no preview/RTSP/RTMP viewers the
+     * hub's subscriber count is zero and it stops the AI pipeline - docsnap
+     * then reports RUNNING while silently receiving zero detection
+     * callbacks. Same keep-alive mechanism ai_telemetry_reconcile_pipeline
+     * uses; video_hub init (priority 4) always precedes ours (12). If the
+     * subscribe fails we keep running and warn - the pipeline is then held
+     * by a viewer or telemetry exactly as before this change. */
+    if (g_docsnap.hub_sub == VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
+        g_docsnap.hub_sub = video_hub_subscribe(VIDEO_HUB_SUBSCRIBER_CUSTOM,
+                                                docsnap_hub_frame_cb, NULL, NULL);
+        if (g_docsnap.hub_sub == VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
+            LOG_SVC_WARN("docsnap: no pipeline subscription - detections "
+                         "rely on telemetry/viewers keeping AI running");
+        }
+    }
     return AICAM_OK;
 }
 
@@ -637,6 +669,11 @@ aicam_result_t docsnap_service_stop(void)
     }
     g_docsnap.running = AICAM_FALSE;
     osEventFlagsSet(g_docsnap.ev, DOCSNAP_FLAG_STOP);
+    /* release the pipeline keep-alive before waiting on the worker */
+    if (g_docsnap.hub_sub != VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
+        video_hub_unsubscribe(g_docsnap.hub_sub);
+        g_docsnap.hub_sub = VIDEO_HUB_INVALID_SUBSCRIBER_ID;
+    }
     if (g_docsnap.thread) {
         /* Upstream review P2: the worker is created detached (zero
          * attribute bits), so osThreadJoin() returns osErrorResource

@@ -138,14 +138,17 @@ broker), network outage (photo kept PENDING without blink or duplicate
 capture, auto-retransmit after recovery), and repeated place/remove
 cycles without jam.
 
-**Version**: 4.3.1.356 (production `aac5422d` — blink restored to
+**Version**: 4.3.1.357 (production `aac5422d` — blink restored to
 publish-success semantics, per-message-PUBACK machinery removed per the
 final product ruling; tests `151ec0ce`; docs `32523f7d`/`3ab7c2ba`/`5be7d60c`;
-plus the upstream-review fix commit at the branch tip — coordinator
-retransmit scheduling after a quick-confirm timeout, fill-light on/off
-restore after the hint blink, cooperative worker reclaim on stop,
-per-detection upload-eligibility re-check, threshold-alias documentation
-and host-suite compile fixes).
+plus the upstream-review fix commits at the branch tip — docsnap now holds
+its own hub subscription so the inference pipeline keeps running on a
+headless unit (telemetry disabled is the default and the hub otherwise
+stops the pipeline at zero subscribers, silently starving docsnap of
+detection callbacks); coordinator retransmit scheduling after a
+quick-confirm timeout, fill-light on/off restore after the hint blink,
+cooperative worker reclaim on stop, per-detection upload-eligibility
+re-check, threshold-alias documentation and host-suite compile fixes).
 
 **Deployment status**: 4.3.1.355 is flashed, accepted on the reference
 device and frozen as the delivery candidate (report:
