@@ -94,6 +94,7 @@ typedef struct {
     uint8_t ack_head;                 /* next to process */
     uint8_t ack_count;
     volatile aicam_bool_t degraded;   /* upload path cannot deliver JPEG */
+    volatile aicam_bool_t worker_alive; /* worker sets FALSE just before returning */
 } docsnap_ctx_t;
 
 static docsnap_ctx_t g_docsnap = {0};
@@ -258,10 +259,18 @@ static void docsnap_log_stack_watermark(void)
                  (unsigned long)(p - base), (unsigned long)sizeof(docsnap_worker_stack));
 }
 
+static void docsnap_check_upload_path(void); /* forward: defined below */
+
 static void docsnap_fire_capture(void)
 {
     /* Upload precondition (A deployment constraint): a photo that can never
-     * reach NeoMind must not consume a placement round. */
+     * reach NeoMind must not consume a placement round.
+     * Upstream review P2: degraded is re-evaluated HERE, not only at
+     * start() - a runtime upload-config change (/api/v1/capture/
+     * upload-config reloads the coordinator without restarting docsnap)
+     * must take effect on the next detection instead of requiring a
+     * reboot to resume document capture. */
+    docsnap_check_upload_path();
     if (g_docsnap.degraded) {
         LOG_SVC_WARN("docsnap: upload path cannot deliver JPEG "
                      "(LOCAL_ONLY or METADATA_ONLY) - capture skipped");
@@ -445,6 +454,7 @@ static void docsnap_handle_ai_sample(void)
 static void docsnap_task(void *arg)
 {
     (void)arg;
+    g_docsnap.worker_alive = AICAM_TRUE;
     LOG_SVC_INFO("docsnap: worker started");
     while (g_docsnap.running) {
         uint32_t flags = osEventFlagsWait(g_docsnap.ev,
@@ -467,6 +477,8 @@ static void docsnap_task(void *arg)
     }
     g_docsnap.svc_state = SERVICE_STATE_SHUTDOWN;
     LOG_SVC_INFO("docsnap: worker exited");
+    /* last statement: stop() uses this to stop waiting and reclaim */
+    g_docsnap.worker_alive = AICAM_FALSE;
 }
 
 /* --------------------- restart recovery & preconditions ------------------ */
@@ -605,6 +617,7 @@ aicam_result_t docsnap_service_start(void)
     attr.stack_mem = docsnap_worker_stack;
     attr.stack_size = DOCSNAP_THREAD_STACK;
     attr.priority = osPriorityBelowNormal;
+    g_docsnap.worker_alive = AICAM_TRUE; /* task re-asserts at entry; stop waits on it */
     g_docsnap.thread = osThreadNew(docsnap_task, NULL, &attr);
     if (!g_docsnap.thread) {
         g_docsnap.running = AICAM_FALSE;
@@ -625,7 +638,22 @@ aicam_result_t docsnap_service_stop(void)
     g_docsnap.running = AICAM_FALSE;
     osEventFlagsSet(g_docsnap.ev, DOCSNAP_FLAG_STOP);
     if (g_docsnap.thread) {
-        osThreadJoin(g_docsnap.thread);
+        /* Upstream review P2: the worker is created detached (zero
+         * attribute bits), so osThreadJoin() returns osErrorResource
+         * WITHOUT waiting, and a returning worker leaves its ThreadX
+         * thread object + this static stack registered - the next
+         * osThreadNew() failed the stack-overlap check, blocking docsnap
+         * restart until reboot (same failure the MQTT service hit and
+         * fixed at App 348). Wait bounded for the cooperative exit (the
+         * loop checks STOP between iterations; 40 s also covers a capture
+         * chain already in flight, so the terminate backstop below only
+         * fires on a truly wedged worker), then reclaim unconditionally -
+         * osThreadTerminate frees the thread object and its stack
+         * registration. */
+        for (uint32_t i = 0; i < 400u && g_docsnap.worker_alive; i++) {
+            osDelay(100);
+        }
+        osThreadTerminate(g_docsnap.thread);
         g_docsnap.thread = NULL;
     }
     g_docsnap.svc_state = SERVICE_STATE_SHUTDOWN;

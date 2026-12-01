@@ -136,7 +136,15 @@ static int32_t get_confidence_threshold(void *params, float *threshold)
 
 static int32_t set_nms_threshold(void *params, float threshold)
 {
-    /* no boxes; keep conf threshold so the web UI slider stays meaningful */
+    /* Single-box model: no NMS ever takes place, so this control
+     * intentionally aliases the presence confidence threshold (keeps the
+     * web UI slider meaningful). NOTE the pipeline init applies the
+     * confidence setting first and this one second (video_ai_node), so
+     * the LAST write wins: the nms setting is the effective document
+     * threshold at runtime (upstream review P1). Decoupling the two would
+     * silently reactivate whatever stale/conflicting confidence value is
+     * persisted instead - kept as one control by design; changing either
+     * slider changes capture eligibility. */
     return set_confidence_threshold(params, threshold);
 }
 

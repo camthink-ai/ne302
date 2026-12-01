@@ -470,7 +470,8 @@ int main(void)
         const char *st = fs_state_of("cap_1796020000_00002");
         for (int i = 0; i < FS_MAX_FILES; i++)
             if (g_fs[i].data && strstr(g_fs[i].path, "00002"))
-                        (const char *)strstr((const char *)g_fs[i].data, "\"state\"") ? strstr((const char *)g_fs[i].data, "\"state\"") : "(none)");
+                printf("  [dbg] meta snapshot: %s\n",
+                       (const char *)(strstr((const char *)g_fs[i].data, "\"state\"") ? strstr((const char *)g_fs[i].data, "\"state\"") : "(none)"));
         CHECK(st && strstr(st, "PENDING"));      /* kept; coordinator retransmits */
         CHECK(strstr(st, "SENT") == NULL);       /* never falsely marked sent */
     }
@@ -590,7 +591,9 @@ int main(void)
         record_info_t dbgrec[8];
         upload_coordinator_flush_once();         /* MUST return */
         uint64_t budget = 2u * 3000u + 3000u;    /* n*FLUSH_PER_RECORD + BASE */
-                (unsigned long long)(fake_uptime - t0), (unsigned long long)budget, fake_publish_calls);
+        printf("  flush pass returned: uptime_delta=%llu budget=%llu publish_calls=%llu\n",
+               (unsigned long long)(fake_uptime - t0), (unsigned long long)budget,
+               (unsigned long long)fake_publish_calls);
         CHECK(fake_uptime - t0 >= budget);       /* deadline actually bounded it */
         CHECK(fake_publish_calls >= 2);          /* both records were attempted */
         /* unconfirmed photos are RETAINED: still on disk, still PENDING

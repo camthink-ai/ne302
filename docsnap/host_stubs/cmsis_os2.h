@@ -30,6 +30,7 @@ static inline int osEventFlagsDelete(osEventFlagsId_t f){(void)f;return osOK;}
 extern osThreadId_t harness_osThreadNew_hook(void(*fn)(void*),void *arg,const void *a);
 static inline osThreadId_t osThreadNew(void(*fn)(void*),void *arg,const osThreadAttr_t *a){ return harness_osThreadNew_hook(fn,arg,a); }
 static inline int osThreadJoin(osThreadId_t t){(void)t;return osOK;}
+static inline int osThreadTerminate(osThreadId_t t){(void)t;return osOK;}
 extern uint32_t harness_delay_calls;
 static inline void osDelay(uint32_t ms){(void)ms;harness_delay_calls++;}
 #endif

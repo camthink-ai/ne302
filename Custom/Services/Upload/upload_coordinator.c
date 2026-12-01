@@ -3667,10 +3667,12 @@ aicam_result_t upload_coordinator_enqueue_capture(
     /* Dispatch */
     switch (mode) {
     case CAPTURE_MODE_INSTANT:
-        /* Sync attempt. Only on success do we kick a sweep of pending/ -
-         * a successful upload means the channel is up, so earlier-failed
-         * records are worth retrying now. On failure the channel is down
-         * and a sweep would just waste IO; leave pending/ untouched. */
+        /* Sync attempt. Kick a sweep of pending/ whenever the channel is
+         * PROVEN up: a fully confirmed record proves it (App 350 form), and
+         * since App 356 so does a publish rc>=0 whose 300 ms quick-confirm
+         * window timed out - the publish call itself just rode the link.
+         * On a publish FAILURE the channel is down and a sweep would just
+         * waste IO; leave pending/ untouched (App 350 form). */
         {
             aicam_bool_t published = AICAM_FALSE;
             /* App 355: SHORT confirm window on the foreground path - the
@@ -3680,7 +3682,14 @@ aicam_result_t upload_coordinator_enqueue_capture(
             aicam_result_t r = upload_one_record(fs, id, ai_result, &published,
                                                  UPLOAD_CONFIRM_QUICK_MS);
             UPLOAD_LOG("INSTANT upload_one_record=%d published=%d\r\n", r, published);
-            if (r == AICAM_OK) {
+            if (r == AICAM_OK || published) {
+                /* App 356 (upstream review): without this sweep an
+                 * unconfirmed record could strand in pending/ until the
+                 * NEXT capture - and a latched placement produces no next
+                 * capture until the document is removed and replaced. The
+                 * worker itself sleeps on osWaitForever, so the sweep must
+                 * be scheduled here. Bounded: do_flush_pass carries its
+                 * own per-record budget. */
                 upload_coordinator_kick();
             }
             /* App 353/355: outcome carries the caller-facing truth:

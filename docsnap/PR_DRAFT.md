@@ -111,6 +111,14 @@ wait for a NeoMind ack). Removing the document re-arms the flow.
 - SENT photos are not re-blinked; coordinator retransmits do not blink.
 - Detection model is placement-sensitive (chaotic decision surface);
   deployment baseline 4/6, 4/10 @ 0.30.
+- **Threshold control alias (by design)**: DocPresence emits a single box,
+  so its NMS setting intentionally aliases the presence confidence
+  threshold (keeps the web UI slider meaningful). The pipeline applies
+  the confidence setting first and the NMS setting second, so the NMS
+  value is the effective document threshold at runtime; changing either
+  slider changes capture eligibility. Decoupling the two would silently
+  reactivate the persisted confidence value instead - kept as one
+  control.
 
 ## Deployment and on-device acceptance
 
@@ -130,11 +138,17 @@ broker), network outage (photo kept PENDING without blink or duplicate
 capture, auto-retransmit after recovery), and repeated place/remove
 cycles without jam.
 
-**Version**: 4.3.1.355 (production `aac5422d` — blink restored to
+**Version**: 4.3.1.356 (production `aac5422d` — blink restored to
 publish-success semantics, per-message-PUBACK machinery removed per the
-final product ruling; tests `151ec0ce`; docs `32523f7d`/`3ab7c2ba`;
-branch tip `3ab7c2ba`).
+final product ruling; tests `151ec0ce`; docs `32523f7d`/`3ab7c2ba`/`5be7d60c`;
+plus the upstream-review fix commit at the branch tip — coordinator
+retransmit scheduling after a quick-confirm timeout, fill-light on/off
+restore after the hint blink, cooperative worker reclaim on stop,
+per-detection upload-eligibility re-check, threshold-alias documentation
+and host-suite compile fixes).
 
 **Deployment status**: 4.3.1.355 is flashed, accepted on the reference
 device and frozen as the delivery candidate (report:
-`docsnap/ACCEPTANCE_355.md`).
+`docsnap/ACCEPTANCE_355.md`). The review-fix update (4.3.1.356) is built
+and host-test verified; the reference device intentionally remains on the
+accepted 4.3.1.355 pending deployment authorization.
