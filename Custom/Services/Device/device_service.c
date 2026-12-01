@@ -1585,7 +1585,19 @@ aicam_result_t device_service_light_set_brightness(uint32_t brightness_level)
     // Set PWM duty cycle
     uint8_t duty = brightness_level;
     device_ioctl(g_device_service.light_device, MISC_CMD_PWM_SET_DUTY, (uint8_t *)&duty, 0);
-    
+
+    /* Upstream review P1: a duty write alone does not (re)light the output.
+     * If the streaming fill-light sync currently has the lamp ON, re-issue
+     * PWM_ON so a finite blink that ends in the OFF state (e.g. the docsnap
+     * soft hint: brightness override -> blink -> restore) cannot leave the
+     * configured illumination dark - fill_light_sync() would not notice
+     * (no state or duty change from its viewpoint, so it never re-issues
+     * PWM_ON itself). Only the docsnap override/restore pair calls this;
+     * when the lamp is off this branch is skipped and OFF stays OFF. */
+    if (g_device_service.fill_light_active) {
+        device_ioctl(g_device_service.light_device, MISC_CMD_PWM_ON, 0, 0);
+    }
+
     LOG_SVC_INFO("Light brightness set to: %u%% (duty: %u)", brightness_level, duty);
     
     return AICAM_OK;

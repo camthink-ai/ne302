@@ -92,6 +92,8 @@ typedef struct {
     uint32_t output_jpeg_size;            // Output JPEG size
     uint32_t processing_time_ms;          // Total processing time
     aicam_bool_t success;                 // Processing success flag
+    uint8_t *diag_out_buf;                // live raw output buffer (not owned)
+    uint32_t diag_out_buf_size;           // its size
 } ai_single_inference_result_t;
 
 /**
@@ -108,6 +110,9 @@ typedef struct {
     uint32_t draw_image_width;           // Draw image width
     uint32_t draw_image_height;          // Draw image height
     uint32_t draw_image_quality;         // Draw image quality
+    uint32_t diag_dump;                  // App 334: return raw NPU input in response
+    uint32_t diag_part;                  // App 334: slice index (0-based)
+    uint32_t diag_parts;                 // App 334: total slices (0 or 1 = whole)
 } model_validation_config_t;
 
 

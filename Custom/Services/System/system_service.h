@@ -664,6 +664,21 @@ typedef struct {
 typedef struct {
     aicam_result_t result;
     uint64_t duration_ms;
+    char image_id[80];   ///< generated image id (docsnap ack matching; empty on failure)
+    /**
+     * App 355 (A final product ruling): the upload outcome of the
+     * coordinator chain, UCC_OUTCOME_PUBLISHED / UCC_OUTCOME_PENDING /
+     * UCC_OUTCOME_LOST (upload_coordinator.h).  Callers (docsnap) switch on
+     * THIS field to decide blink / latch instead of inferring from
+     * (image_id != empty) + (result == AICAM_OK):
+     *   LOST      = nothing captured, or the photo was neither persisted
+     *               nor published -> nothing survived this round;
+     *   PENDING   = photo persisted, publish failed/unconfirmed (the
+     *               coordinator retransmits; docsnap must not blink);
+     *   PUBLISHED = THIS photo's MQTT publish call returned success
+     *               (blink trigger - no PUBACK wait involved).
+     */
+    int upload_outcome;
 } system_capture_response_t;
 
 /**
@@ -696,6 +711,15 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
  * @return AICAM_TRUE if capture is running, AICAM_FALSE otherwise
  */
 aicam_bool_t system_service_capture_in_progress(void);
+
+/**
+ * @brief Image id of the most recent capture (set inside the capture flow).
+ *        Single-capture-at-a-time is guaranteed by the capture guard.
+ * @param buf Output buffer
+ * @param len Buffer length
+ * @return AICAM_OK on success, AICAM_ERROR_NOT_FOUND when empty
+ */
+aicam_result_t system_service_get_last_image_id(char *buf, uint32_t len);
 
 /**
  * @brief Register PIR debug commands

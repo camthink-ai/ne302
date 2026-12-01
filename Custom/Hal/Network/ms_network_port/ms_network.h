@@ -57,6 +57,7 @@ typedef struct
 /// @brief Network object
 typedef struct
 {
+    uint32_t magic;            /* MS_NETWORK_MAGIC while the handle is live */
     int sock_fd;
     SemaphoreHandle_t rx_lock;
     SemaphoreHandle_t tx_lock;

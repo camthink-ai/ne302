@@ -6,6 +6,10 @@
  */
 
 #include "system_service.h"
+
+
+/* docsnap ack matching: last capture image id (single-writer under capture guard) */
+extern char g_system_last_capture_image_id[80];
 #include "buffer_mgr.h"
 #include "debug.h"
 #include "drtc.h"
@@ -91,7 +95,15 @@
 
  static struct system_service_context_s g_system_service_ctx = {0};
 static volatile aicam_bool_t g_capture_in_progress = AICAM_FALSE;
+/* App 354 (P0-02): the REAL upload outcome of the last capture (UCC_OUTCOME_*),
+ * consumed by docsnap directly instead of inferring it from
+ * (image_id != empty) + (return == AICAM_OK).  Single capture guard makes
+ * the module-static race-free.  Reset to LOST on every request entry, set by
+ * the upload path that actually handled the photo. */
+static int g_system_last_capture_outcome = UCC_OUTCOME_LOST;
 static volatile aicam_bool_t g_fast_fail_mqtt_policy = AICAM_FALSE;
+
+
 static const system_capture_request_t g_capture_defaults = {
     .enable_ai = AICAM_TRUE,
     .chunk_size = 0,
@@ -3539,6 +3551,21 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
 
     g_fast_fail_mqtt_policy = resolved.fast_fail_mqtt;
 
+    /* Defensive init: before this request produces anything, a caller that
+     * inspects the response must see "no photo, nothing survived" (App 354
+     * P0-02 - the early rejects below never fill the response otherwise). */
+    if (response) {
+        response->result = AICAM_ERROR;
+        response->duration_ms = 0;
+        response->image_id[0] = '\0';
+        response->upload_outcome = UCC_OUTCOME_LOST;
+    }
+
+    /* See capture_and_upload_mqtt entry: the response id must be empty
+     * unless THIS request produced a photo (docsnap latch semantics). */
+    g_system_last_capture_image_id[0] = '\0';
+    g_system_last_capture_outcome = UCC_OUTCOME_LOST;
+
     uint64_t start_ms = rtc_get_uptime_ms();
     aicam_result_t ret = system_service_capture_and_upload_mqtt(
         resolved.enable_ai,
@@ -3552,9 +3579,26 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
     if (response) {
         response->result = ret;
         response->duration_ms = duration_ms;
+        strncpy(response->image_id, g_system_last_capture_image_id,
+                sizeof(response->image_id) - 1);
+        response->image_id[sizeof(response->image_id) - 1] = '\0';
+        response->upload_outcome = g_system_last_capture_outcome;
     }
 
     return ret;
+}
+
+aicam_result_t system_service_get_last_image_id(char *buf, uint32_t len)
+{
+    if (!buf || len == 0) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    /* defined in system_service_capture_and_upload_mqtt's translation unit
+     * scope below; single writer under the capture guard */
+    extern char g_system_last_capture_image_id[80];
+    strncpy(buf, g_system_last_capture_image_id, len - 1);
+    buf[len - 1] = '\0';
+    return buf[0] ? AICAM_OK : AICAM_ERROR_NOT_FOUND;
 }
 
 /* ==================== SD Card Storage Helper Functions ==================== */
@@ -3740,6 +3784,8 @@ static aicam_result_t generate_inference_json(const nn_result_t *nn_result,
  * @param qos MQTT QoS level (0, 1, or 2)
  * @return AICAM_OK on success, error code otherwise
  */
+char g_system_last_capture_image_id[80]; /* docsnap ack matching (single capture guard) */
+
 aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                                                      uint32_t chunk_size,
                                                      aicam_bool_t store_to_sd,
@@ -3749,6 +3795,12 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         LOG_SVC_WARN("Capture rejected: busy or OTA in progress");
         return AICAM_ERROR_BUSY;
     }
+    /* Clear the previous capture's id FIRST: callers use a non-empty
+     * response image_id to tell "a photo exists this round" from "nothing
+     * was captured" (docsnap latch semantics, App 352).  A stale id from
+     * an earlier capture must never look like a fresh photo. */
+    g_system_last_capture_image_id[0] = '\0';
+    g_system_last_capture_outcome = UCC_OUTCOME_LOST;
     g_capture_in_progress = AICAM_TRUE;
 
     if (!g_system_service_ctx.is_initialized || !g_system_service_ctx.controller) {
@@ -3829,7 +3881,20 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         (void)device_service_camera_get_jpeg_params(&jpeg_enc_param);
 
         mqtt_image_metadata_t metadata = {0};
-        mqtt_service_generate_image_id(metadata.image_id, "cam01");
+        if (mqtt_service_generate_image_id(metadata.image_id, "cam01") != AICAM_OK) {
+            /* A P0: without a guaranteed-unique id the photo can never be
+             * ack-correlated - abort before enqueue (docsnap latch stays
+             * open and the next detection retries). */
+            LOG_SVC_ERROR("capture: image id generation failed - abort before enqueue");
+            device_service_camera_free_jpeg_buffer(jpeg_buffer);
+            g_capture_in_progress = AICAM_FALSE;
+            return AICAM_ERROR;
+        }
+        /* docsnap ack matching: single capture at a time (guarded), so a
+         * module-static "last id" is race-free (App 340 / docsnap). */
+        strncpy(g_system_last_capture_image_id, metadata.image_id,
+                sizeof(g_system_last_capture_image_id) - 1);
+        g_system_last_capture_image_id[sizeof(g_system_last_capture_image_id) - 1] = '\0';
         metadata.timestamp = rtc_get_timeStamp();
         metadata.format    = MQTT_IMAGE_FORMAT_JPEG;
         metadata.width     = jpeg_enc_param.ImageWidth;
@@ -3893,12 +3958,28 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         }
 
         wakeup_source_type_t ws = system_service_get_wakeup_source_type();
+        int coord_outcome = UCC_OUTCOME_LOST;
         aicam_result_t coord_ret = upload_coordinator_enqueue_capture(
             jpeg_buffer, (uint32_t)jpeg_size,
             inf_jpeg, inf_jpeg_size,
             ai_json,
             ai_result_ptr,
-            &metadata, trigger_type, ws);
+            &metadata, trigger_type, ws, &coord_outcome);
+        if (coord_outcome == UCC_OUTCOME_LOST) {
+            /* App 353 three-state (A review): a photo that was neither
+             * persisted nor delivered does not exist for the caller - clear
+             * the id so docsnap treats this round as "nothing captured"
+             * (latch not opened, no blink, next detection retries). */
+            LOG_SVC_ERROR("capture: coordinator outcome LOST (%d) - id invalidated",
+                          (int)coord_ret);
+            g_system_last_capture_image_id[0] = '\0';
+        }
+        /* App 355: hand the coordinator's three-state result to the caller
+         * verbatim - docsnap switches on it (blink / no-blink / retry)
+         * instead of inferring from (id, return value).  PUBLISHED means
+         * the publish API returned success (blink trigger); the PUBACK is
+         * the coordinator's own bookkeeping and never gates the blink. */
+        g_system_last_capture_outcome = coord_outcome;
 
         /* Free inference JPEG (owned by quick_snapshot/jpegc - use camera free) */
         if (inf_jpeg) {
@@ -4360,8 +4441,15 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         }
         LOG_SVC_DEBUG("[TIMING] PUBACK timeout: %u ms (based on %u bytes)", puback_timeout, published_size);
 
-        if(mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) != AICAM_OK){
+        /* App 355: back to the plain PUBLISHED-event wait (350 behavior).
+         * The blink never depended on this path and the coordinator owns
+         * per-record confirmation for the docsnap chain. */
+        int confirm_ok =
+            (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK);
+        if (!confirm_ok) {
             LOG_SVC_ERROR("[TIMING] Step 6 FAILED: Wait for published event failed");
+        }
+        if (!confirm_ok){
             if (!webhook_succeeded) {
                 upload_result = AICAM_ERROR;
             }

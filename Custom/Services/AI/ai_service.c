@@ -5,11 +5,13 @@
  */
 
 #include "ai_service.h"
+#include "docsnap_service.h"
 #include "aicam_types.h"
 #include "debug.h"
 #include "buffer_mgr.h"
 #include "dev_manager.h"
 #include "mem.h"
+#include "generic_math.h"
 #include "pixel_format_map.h"
 #include "ai_draw_service.h"
 #include <string.h>
@@ -1420,6 +1422,18 @@ static void ai_telemetry_result_callback(const nn_result_t *result, uint32_t fra
                                          uint32_t inference_time_ms, void *user_data)
 {
     (void)user_data;
+
+    /* Docsnap trigger feed: independent of telemetry enable, must run before
+     * the telemetry early-return.  Non-blocking (event flag set only).
+     * Gate on the document class so other OD models never fire docsnap. */
+    if (result->is_valid && result->type == PP_TYPE_OD &&
+        result->od.nb_detect > 0 && result->od.detects &&
+        result->od.detects[0].class_name &&
+        strcmp(result->od.detects[0].class_name, "document") == 0) {
+        docsnap_service_notify_ai(AICAM_TRUE);
+    } else {
+        docsnap_service_notify_ai(AICAM_FALSE);
+    }
 
     if (!g_ai_telemetry.initialized || !mqtt_service_get_telemetry_enabled()) {
         return;

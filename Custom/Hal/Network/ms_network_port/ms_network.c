@@ -1,11 +1,35 @@
 #include <stdio.h>
 #include <string.h>
+#include <stdbool.h>
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "lwip/altcp_tls.h"
 #include "mbedtls/debug.h"
 #include "Log/debug.h"
 #include "ms_network.h"
+
+/* Handle liveness guard. The ms_network_t block lives in the PSRAM slab pool;
+ * on 2026-11-24 two HardFaults occurred because the struct's rx_lock/tx_lock
+ * were overwritten by an out-of-bounds writer (value 0x07e007e0) and
+ * xSemaphoreTake dereferenced the garbage handle. Public entries validate the
+ * magic and refuse the operation with a full diagnostic dump instead of
+ * faulting: this keeps the device alive and timestamps the corruption window
+ * (evidence: docsnap/evidence/detect_diag_1124). */
+#define MS_NETWORK_MAGIC 0x4D534E54u /* "MSNT" */
+
+static bool ms_network_handle_valid(ms_network_handle_t network, const char *caller)
+{
+    if (network == NULL) return false;
+    if (network->magic != MS_NETWORK_MAGIC) {
+        LOG_DRV_ERROR(
+            "%s: CORRUPT network handle %p magic=0x%08x (want 0x%08x) "
+            "rx_lock=%p tx_lock=%p sock_fd=%d -- operation refused",
+            caller, (void *)network, (unsigned)network->magic, MS_NETWORK_MAGIC,
+            (void *)network->rx_lock, (void *)network->tx_lock, network->sock_fd);
+        return false;
+    }
+    return true;
+}
 
 /// @brief Network receive data
 /// @param network_ Network handle
@@ -234,6 +258,7 @@ ms_network_handle_t ms_network_init(const network_tls_config_t *tls_config)
     }
     xSemaphoreTake(network->rx_lock, portMAX_DELAY);
     xSemaphoreTake(network->tx_lock, portMAX_DELAY);
+    network->magic = MS_NETWORK_MAGIC;
     network->sock_fd = -1;
     if (tls_config != NULL && (tls_config->ca_data || tls_config->client_cert_data || tls_config->client_key_data)) {
         
@@ -356,6 +381,7 @@ int ms_network_connect(ms_network_handle_t network, const char *host, uint16_t p
     struct in_addr **addr_list = NULL;
     struct sockaddr_in server_addr;
     if (network == NULL || host == NULL || port == 0) return NET_ERR_INVALID_ARG;
+    if (!ms_network_handle_valid(network, "connect")) return NET_ERR_INVALID_STATE;
 
     // Resolve hostname
     he = lwip_gethostbyname(host);
@@ -491,6 +517,7 @@ int ms_network_recv(ms_network_handle_t network, uint8_t *buf, uint32_t len, uin
     int ret = 0;
     size_t rlen = len;
     if (network == NULL) return NET_ERR_INVALID_ARG;
+    if (!ms_network_handle_valid(network, "recv")) return NET_ERR_INVALID_STATE;
     network->rx_timeout_ms = timeout_ms;
 
     // LOG_DRV_DEBUG("ms_network_recv timeout = %d / %d.", timeout_ms, network->timeout_ms);
@@ -518,6 +545,7 @@ int ms_network_send(ms_network_handle_t network, uint8_t *buf, uint32_t len, uin
     size_t all_slen = 0, slen = 0;
     size_t ssl_max_out_len = 0;
     if (network == NULL) return NET_ERR_INVALID_ARG;
+    if (!ms_network_handle_valid(network, "send")) return NET_ERR_INVALID_STATE;
 
     network->tx_timeout_ms = timeout_ms;
     if (network->tls_enable_flag) {
@@ -547,7 +575,8 @@ int ms_network_send(ms_network_handle_t network, uint8_t *buf, uint32_t len, uin
 void ms_network_close(ms_network_handle_t network)
 {
     if (network == NULL) return;
-    
+    if (!ms_network_handle_valid(network, "close")) return;
+
     xSemaphoreTake(network->rx_lock, portMAX_DELAY);
     xSemaphoreTake(network->tx_lock, portMAX_DELAY);
     if (network->sock_fd >= 0) {
@@ -567,8 +596,10 @@ void ms_network_close(ms_network_handle_t network)
 void ms_network_deinit(ms_network_handle_t network)
 {
     if (network == NULL) return;
-    
-    ms_network_close(network);
+    if (!ms_network_handle_valid(network, "deinit")) return;
+
+    ms_network_close(network); /* close the socket while the magic is still valid */
+    network->magic = 0; /* double-deinit guard: a second call must refuse */
     xSemaphoreTake(network->rx_lock, portMAX_DELAY);
     xSemaphoreTake(network->tx_lock, portMAX_DELAY);
     if (network->tls_enable_flag) {

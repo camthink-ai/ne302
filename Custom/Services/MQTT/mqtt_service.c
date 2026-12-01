@@ -5,6 +5,9 @@
  */
 
 #include "mqtt_service.h"
+#include "docsnap_service.h"
+#include "json_config_internal.h"
+#include "mqtt_image_seq.h"
 #include "aicam_types.h"
 #include "debug.h"
 #include "buffer_mgr.h"
@@ -134,6 +137,7 @@ typedef struct {
     // MQTT connection task
     osThreadId_t connect_task_handle;
     aicam_bool_t connect_task_running;
+    aicam_bool_t connect_task_exit_ack; /* task sets this right before osThreadExit */
 } mqtt_service_context_t;
 
 static mqtt_service_context_t g_mqtt_service = {0};
@@ -1330,6 +1334,7 @@ aicam_result_t mqtt_service_start(void)
             return AICAM_ERROR_NO_MEMORY;
         }
         g_mqtt_service.connect_task_running = AICAM_TRUE;
+        g_mqtt_service.connect_task_exit_ack = AICAM_FALSE;
         LOG_SVC_INFO("MQTT connection task created");
     }
 
@@ -1350,9 +1355,24 @@ aicam_result_t mqtt_service_stop(void)
     
     LOG_SVC_INFO("Stopping MQTT Service...");
     
-    // Stop connection task
+    // Stop connection task — cooperatively. A bare osThreadTerminate can kill
+    // the task while it holds a slab/heap/lwIP lock and corrupt allocator
+    // state (2026-11-24 HardFault pair; docsnap/evidence/detect_diag_1124).
+    // video_pipeline.c uses the same signal-wait-force-kill idiom.
     if (g_mqtt_service.connect_task_handle != NULL) {
         g_mqtt_service.connect_task_running = AICAM_FALSE;
+        int waited_ms = 0;
+        while (!g_mqtt_service.connect_task_exit_ack && waited_ms < 2000) {
+            osDelay(50);
+            waited_ms += 50;
+        }
+        if (!g_mqtt_service.connect_task_exit_ack) {
+            LOG_SVC_WARN("MQTT connection task did not exit in 2s, force-terminating (last resort)");
+        }
+        /* Terminate even after a cooperative exit: osThreadExit alone leaves
+         * the thread object (holding our static stack) allocated, and the next
+         * osThreadNew with the same stack_mem then fails permanently.  At this
+         * point the thread is already dead, so terminate only reclaims. */
         osThreadTerminate(g_mqtt_service.connect_task_handle);
         g_mqtt_service.connect_task_handle = NULL;
         LOG_SVC_INFO("MQTT connection task stopped");
@@ -2428,12 +2448,13 @@ aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bo
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
-    if(g_mqtt_service.config.data_report_qos == 0){
-        //if qos is 0, just wait for timeout
-        osDelay(2000);
-        return AICAM_OK;
-    }
-    
+    /* No data_report_qos==0 shortcut here: every caller waiting on
+     * MQTT_EVENT_PUBLISHED confirms a photo/metadata publish, and those are
+     * floored at QoS 1 (see the publish paths below), so a real PUBACK event
+     * fires.  The old 2s-delay fake success let a record be marked SENT
+     * without broker receipt - the exact gap the 350 clamp must not leave
+     * open on the confirmation side. */
+
     // Convert event_id(s) to flags
     uint32_t flags = 0;
     if (event_id == MQTT_EVENT_ANY) {
@@ -2479,12 +2500,10 @@ aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_m
     if (!g_mqtt_service.initialized || !g_mqtt_service.ack_msg_queue) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    /* QoS 0 has no puback — publish success IS the ack. Return a sentinel
-     * so callers know to treat all pending publishes as confirmed. */
-    if (g_mqtt_service.config.data_report_qos == 0) {
-        *out_msg_id = -1;
-        return AICAM_OK;
-    }
+    /* No data_report_qos==0 sentinel: photo publishes are floored at QoS 1,
+     * so real puback message ids arrive on ack_msg_queue.  The old sentinel
+     * ("treat all pending publishes as confirmed") would defeat the clamp on
+     * the confirmation side. */
     int mid = 0;
     osStatus_t st = osMessageQueueGet(g_mqtt_service.ack_msg_queue, &mid, NULL, timeout_ms);
     if (st != osOK) {
@@ -2493,6 +2512,7 @@ aicam_result_t mqtt_service_get_acked_msg_id(int *out_msg_id, uint32_t timeout_m
     *out_msg_id = mid;
     return AICAM_OK;
 }
+
 
 /**
  * @brief Clear event flag for specific event
@@ -3255,11 +3275,21 @@ aicam_result_t mqtt_service_generate_image_id(char *image_id, const char *prefix
     }
     
     uint64_t timestamp = rtc_get_timeStamp();
+    /* Uniqueness (A fix): persistent monotonic counter (NVS) - survives
+     * reboots, wall-clock independent.  A persistence failure means
+     * uniqueness can no longer be guaranteed: report failure with an empty
+     * id instead of silently succeeding (see mqtt_image_seq.c). */
+    uint32_t seq = 0;
+    if (mqtt_image_seq_next(&seq) != AICAM_OK) {
+        LOG_SVC_ERROR("image id: persistent seq unavailable - refusing to emit a non-unique id");
+        image_id[0] = '\0';
+        return AICAM_ERROR;
+    }
     
     if (prefix && strlen(prefix) > 0) {
-        snprintf(image_id, 64, "%s_%lu", prefix, (unsigned long)timestamp);
+        snprintf(image_id, 64, "%s_%lu_%06lu", prefix, (unsigned long)timestamp, (unsigned long)seq);
     } else {
-        snprintf(image_id, 64, "img_%lu", (unsigned long)timestamp);
+        snprintf(image_id, 64, "img_%lu_%06lu", (unsigned long)timestamp, (unsigned long)seq);
     }
     
     return AICAM_OK;
@@ -3345,6 +3375,7 @@ static cJSON *create_metadata_json(const mqtt_image_metadata_t *metadata)
         case AICAM_CAPTURE_TRIGGER_GPIO:     trigger_str = "gpio";     break;
         case AICAM_CAPTURE_TRIGGER_BUTTON:   trigger_str = "button";   break;
         case AICAM_CAPTURE_TRIGGER_SCHEDULE: trigger_str = "schedule"; break;
+        case AICAM_CAPTURE_TRIGGER_AI_DOC:   trigger_str = "ai_doc";  break;
         default:                             trigger_str = "unknown";  break;
     }
     cJSON_AddStringToObject(meta, "trigger_type", trigger_str);
@@ -3498,12 +3529,18 @@ int mqtt_service_publish_image_with_ai(const char *topic,
     LOG_SVC_INFO("Publishing image with AI result (size: %u, base64: %d, json: %u)",
                 image_size, encoded_len, (uint32_t)strlen(json_str));
 
-    
     // Publish
-    int result = mqtt_service_publish_json(publish_topic, json_str, g_mqtt_service.config.data_report_qos, 0);
-    
+    /* Delivery guarantee (2026-11-24): photo uploads must go out at QoS>=1
+     * regardless of data_report_qos (a stale web form save can silently
+     * reset it to 0, stripping PUBACK-based delivery evidence). */
+    int photo_qos = g_mqtt_service.config.data_report_qos;
+    if (photo_qos < 1) {
+        photo_qos = 1;
+    }
+    int result = mqtt_service_publish_json(publish_topic, json_str, photo_qos, 0);
+
     buffer_free(json_str);
-    
+
     return result;
 }
 
@@ -3576,6 +3613,11 @@ int mqtt_service_publish_ai_result(const char *topic,
     // Use default QoS if not specified
     if (qos < 0) {
         qos = g_mqtt_service.config.data_report_qos;
+        /* Same delivery guarantee as publish_image_with_ai: metadata-only
+         * capture uploads also floor at QoS 1. */
+        if (qos < 1) {
+            qos = 1;
+        }
     }
     
     // Use default topic if not specified
@@ -3674,7 +3716,13 @@ int mqtt_service_publish_image_chunked(const char *topic,
     }
     
     // Publish header
-    int result = mqtt_service_publish_json(publish_topic, header_str, g_mqtt_service.config.data_report_qos, 0);
+    /* Delivery guarantee: chunked photo headers floor at QoS 1, same as
+     * publish_image_with_ai (data_report_qos can be reset to 0 via web). */
+    int photo_qos = g_mqtt_service.config.data_report_qos;
+    if (photo_qos < 1) {
+        photo_qos = 1;
+    }
+    int result = mqtt_service_publish_json(publish_topic, header_str, photo_qos, 0);
     buffer_free(header_str);
     
     if (result < 0) {
@@ -3732,7 +3780,9 @@ int mqtt_service_publish_image_chunked(const char *topic,
         }
         
         // Publish chunk
-        result = mqtt_service_publish_json(publish_topic, chunk_str, g_mqtt_service.config.data_report_qos, 0);
+        /* Delivery guarantee: chunked photo data chunks floor at QoS 1, same
+         * as the header publish above (data_report_qos can be reset via web). */
+        result = mqtt_service_publish_json(publish_topic, chunk_str, photo_qos, 0);
         buffer_free(chunk_str);
         
         if (result < 0) {
@@ -3903,6 +3953,15 @@ aicam_result_t mqtt_service_parse_control_cmd(const char *json_message, size_t j
         cmd->cmd_type = MQTT_CMD_SLEEP;
     } else if (strcmp(cmd_str, "task_completed") == 0) {
         cmd->cmd_type = MQTT_CMD_TASK_COMPLETED;
+    } else if (strcmp(cmd_str, "photo_ack") == 0) {
+        /* Docsnap: NeoMind confirmed photo receipt (docsnap/DESIGN.md §3).
+         * image_id is optional at top level; absent = unordered ack. */
+        cmd->cmd_type = MQTT_CMD_PHOTO_ACK;
+        cJSON *img_item = cJSON_GetObjectItem(json, "image_id");
+        if (img_item && cJSON_IsString(img_item)) {
+            strncpy(cmd->image_id, img_item->valuestring, sizeof(cmd->image_id) - 1);
+            cmd->image_id[sizeof(cmd->image_id) - 1] = '\0';
+        }
     } else {
         LOG_SVC_ERROR("Unknown command: %s", cmd_str);
         cJSON_Delete(json);
@@ -4018,6 +4077,15 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
             if (result != AICAM_OK) {
                 LOG_SVC_ERROR("Task completed command failed: %d", result);
             }
+            break;
+        }
+
+        case MQTT_CMD_PHOTO_ACK: {
+            /* fire-and-forget: docsnap owns matching + LED semantics */
+            LOG_SVC_INFO("Executing photo_ack command (id=%s)",
+                         cmd->image_id[0] ? cmd->image_id : "<unordered>");
+            docsnap_service_notify_ack(cmd->image_id[0] ? cmd->image_id : NULL);
+            result = AICAM_OK;
             break;
         }
         
@@ -4168,8 +4236,10 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
         }
     }
     
-    // Send response
-    mqtt_control_cmd_send_response(&cmd, result, response_topic);
+    // Send response (photo_ack is fire-and-forget: no report echo)
+    if (cmd.cmd_type != MQTT_CMD_PHOTO_ACK) {
+        mqtt_control_cmd_send_response(&cmd, result, response_topic);
+    }
 }
 
 /* ==================== CLI Command Registration ==================== */
@@ -4195,8 +4265,9 @@ static void mqtt_connect_task(void *argument)
     
     int retry_count = 5;
     while (g_mqtt_service.connect_task_running && g_mqtt_service.running && retry_count > 0) {
-        // Wait for STA to be ready (with timeout to allow periodic check)
-        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, osWaitForever);
+        // Wait for STA to be ready (bounded timeout so a stop request is
+        // observed promptly; osWaitForever here could park past a stop).
+        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, 1000);
         
         if (result == AICAM_OK) {
             // STA is connected, check if MQTT should connect
@@ -4223,6 +4294,7 @@ static void mqtt_connect_task(void *argument)
     }
     
     LOG_SVC_INFO("MQTT connection task exiting");
+    g_mqtt_service.connect_task_exit_ack = AICAM_TRUE;
     osThreadExit();
 }
 

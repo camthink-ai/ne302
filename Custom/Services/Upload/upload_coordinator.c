@@ -44,6 +44,7 @@
 #include <inttypes.h>
 #include <time.h>
 
+
 /* Verbose [UPLOAD] diagnostic logs. Default OFF - set to 1 to trace init,
  * space checks, enqueue/dispatch, network waits, and flush passes. Key
  * operational info still goes through LOG_SVC_* (the log system) regardless. */
@@ -73,6 +74,11 @@
  *
  * Tune PER_RECORD to your typical publish+ack latency. MAX is the hard cap on
  * a single wake's upload time (low-power budget). */
+/* App 355: foreground confirm window.  Blink fires on publish success; this
+ * only bounds how long the foreground lingers hoping to mark the record SENT
+ * in place.  A puback slower than this leaves the record PENDING for the
+ * existing background retransmit (acceptance row 2). */
+#define UPLOAD_CONFIRM_QUICK_MS 300u
 #define FLUSH_PER_RECORD_MS    3000u   /* publish + ack estimate per record    */
 #define FLUSH_BASE_MS          3000u   /* channel wait + overhead              */
 #define FLUSH_MAX_BUDGET_MS    30000u  /* hard cap on one flush pass           */
@@ -261,7 +267,9 @@ static aicam_result_t move_record(FS_Type_t fs, const char *id,
                                    record_state_t from, record_state_t to);
 static aicam_result_t parse_meta_file(FS_Type_t fs, const char *path, cJSON **out_json);
 static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
-                                        const mqtt_ai_result_t *ai_result);
+                                        const mqtt_ai_result_t *ai_result,
+                                        aicam_bool_t *published_now,
+                                        uint32_t confirm_timeout_ms);
 static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                                                mqtt_ai_result_t *out);
 static aicam_result_t cleanup_for_space(FS_Type_t fs, uint64_t need_bytes);
@@ -301,6 +309,7 @@ static const char *trigger_str(aicam_capture_trigger_t t)
     case AICAM_CAPTURE_TRIGGER_GPIO:     return "gpio";
     case AICAM_CAPTURE_TRIGGER_BUTTON:   return "button";
     case AICAM_CAPTURE_TRIGGER_SCHEDULE: return "schedule";
+    case AICAM_CAPTURE_TRIGGER_AI_DOC:   return "ai_doc";  /* docsnap reboot recovery depends on this exact string */
     default:                             return "unknown";
     }
 }
@@ -2451,8 +2460,11 @@ static record_state_t record_state_from_disk(FS_Type_t fs, const char *id)
 }
 
 static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
-                                        const mqtt_ai_result_t *ai_result_in)
+                                        const mqtt_ai_result_t *ai_result_in,
+                                        aicam_bool_t *published_now,
+                                        uint32_t confirm_timeout_ms)
 {
+    if (published_now) *published_now = AICAM_FALSE;
     char meta_path[128];
     path_for_meta(meta_path, sizeof(meta_path), id);
 
@@ -2560,13 +2572,21 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                 rc = mqtt_service_publish_image_chunked(NULL, jpeg, m.size, &m, ai_ptr, 100 * 1024);
             }
             if (rc >= 0) {
+                /* App 355 (A final ruling): the BLINK trigger is "the MQTT
+                 * publish API returned success" - signal it BEFORE any
+                 * puback wait so the caller's LED is never delayed by a
+                 * broker confirmation. */
+                if (published_now) *published_now = AICAM_TRUE;
                 /* publish_image_with_ai just queues the message - wait for the
                  * MQTT puback so we know the broker actually received it.
                  * Without this, the last record of a flush pass can be lost
                  * when we sleep and tear down the network immediately after
-                 * publish. Dynamic timeout matches system_service Step 6. */
-                uint32_t puback_timeout = 5000 + (m.size / 10240) * 2000;
-                if (puback_timeout > 60000) puback_timeout = 60000;
+                 * publish. Dynamic timeout matches system_service Step 6.
+                 * App 355: the foreground passes a SHORT window here - a slow
+                 * or lost puback must not delay the blink; the record simply
+                 * stays PENDING and the existing flush retransmit handles it
+                 * (acceptance row: puback timeout -> coordinator retransmit). */
+                uint32_t puback_timeout = confirm_timeout_ms;
                 if (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK) {
                     result = AICAM_OK;
                 } else {
@@ -2678,7 +2698,7 @@ static aicam_result_t flush_visitor(FS_Type_t fs, const char *id, void *user)
 {
     flush_ctx_t *ctx = (flush_ctx_t *)user;
     ctx->attempts++;
-    aicam_result_t r = upload_one_record(fs, id, NULL);  /* ai_result from disk */
+    aicam_result_t r = upload_one_record(fs, id, NULL, NULL, FLUSH_ACK_TIMEOUT_MS);
     if (r == AICAM_OK) ctx->successes++;
     else               ctx->failures++;
     return AICAM_OK;
@@ -2912,6 +2932,17 @@ static void do_flush_pass(void)
     }
     /* Housekeeping at the tail of every pass */
     purge_old_sent(fs);
+}
+
+/* App 355: one synchronous flush pass over the pending backlog.  The
+ * background task normally drives do_flush_pass via kick/schedule; this
+ * public wrapper exists so host regression tests run the REAL pass against
+ * the REAL coordinator state (A review: regression tests must exercise the
+ * actual call chain), and for manual diagnostics. */
+void upload_coordinator_flush_once(void)
+{
+    if (!g_up.initialized) return;
+    do_flush_pass();
 }
 
 static void upload_task(void *arg)
@@ -3360,8 +3391,10 @@ aicam_result_t upload_coordinator_reload_config(void)
 static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
                                              uint32_t jpeg_size,
                                              const mqtt_image_metadata_t *meta_in,
-                                             const mqtt_ai_result_t *ai_result)
+                                             const mqtt_ai_result_t *ai_result,
+                                             aicam_bool_t *published_now)
 {
+    if (published_now) *published_now = AICAM_FALSE;
     aicam_result_t r = AICAM_ERROR;
     uint32_t wait_ms = 30000;
 
@@ -3386,6 +3419,9 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
                 ? mqtt_service_publish_image_with_ai(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result)
                 : mqtt_service_publish_image_chunked(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result, 100 * 1024);
             if (rc >= 0) {
+                /* App 355: blink trigger fires on publish success - flag it
+                 * before any puback wait. */
+                if (published_now) *published_now = AICAM_TRUE;
                 uint32_t puback_timeout = 5000 + (jpeg_size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;
                 r = (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK)
@@ -3435,8 +3471,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
     const mqtt_ai_result_t *ai_result,
     const mqtt_image_metadata_t *meta_in,
     aicam_capture_trigger_t trigger,
-    wakeup_source_type_t wakeup_src)
+    wakeup_source_type_t wakeup_src,
+    int *outcome)
 {
+    if (outcome) *outcome = UCC_OUTCOME_LOST;   /* default: nothing survives */
     if (!jpeg_buffer || jpeg_size == 0 || !meta_in) return AICAM_ERROR_INVALID_PARAM;
     if (!g_up.initialized) return AICAM_ERROR_NOT_INITIALIZED;
 
@@ -3453,9 +3491,14 @@ aicam_result_t upload_coordinator_enqueue_capture(
     auto_storage_track();
     FS_Type_t fs = g_up.active_fs;
 
-    /* INSTANT + storage=NONE → in-memory upload only, no persistence needed. */
+    /* INSTANT + storage=NONE → in-memory upload only, no persistence needed.
+     * App 354 (P0-01): propagate the real outcome - nothing is persisted on
+     * this path, so a failed direct publish means the photo is LOST. */
     if (mode == CAPTURE_MODE_INSTANT && g_up.cfg.storage == CAPTURE_STORE_NONE) {
-        return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+        aicam_bool_t pub = AICAM_FALSE;
+        aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result, &pub);
+        if (outcome) *outcome = pub ? UCC_OUTCOME_PUBLISHED : UCC_OUTCOME_LOST;
+        return dr;
     }
 
     /* All persistent modes (LOCAL_ONLY / BATCH / SCHEDULED / INSTANT-with-storage)
@@ -3514,7 +3557,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
         if (g_up.storage_full) {
             if (mode == CAPTURE_MODE_INSTANT) {
                 UPLOAD_LOG("storage_full + STOP - INSTANT fast-path, direct publish\r\n");
-                return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                aicam_bool_t pub = AICAM_FALSE;
+                aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result, &pub);
+                if (outcome) *outcome = pub ? UCC_OUTCOME_PUBLISHED : UCC_OUTCOME_LOST;
+                return dr;
             }
             stop_reject_purge_sent(fs);
             return AICAM_ERROR_NO_MEMORY;
@@ -3549,7 +3595,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
                     LOG_SVC_ERROR("upload: count cap cleanup failed");
                     storage_full_set(AICAM_TRUE);
                     if (mode == CAPTURE_MODE_INSTANT) {
-                        return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                        aicam_bool_t pub = AICAM_FALSE;
+                        aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result, &pub);
+                        if (outcome) *outcome = pub ? UCC_OUTCOME_PUBLISHED : UCC_OUTCOME_LOST;
+                        return dr;
                     }
                     return AICAM_ERROR_NO_MEMORY;
                 }
@@ -3559,7 +3608,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
                 /* INSTANT = 即拍即传: JPEG still in RAM - upload direct
                  * even when count cap is reached and policy is STOP. */
                 if (mode == CAPTURE_MODE_INSTANT) {
-                    return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                    aicam_bool_t pub = AICAM_FALSE;
+                    aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result, &pub);
+                    if (outcome) *outcome = pub ? UCC_OUTCOME_PUBLISHED : UCC_OUTCOME_LOST;
+                    return dr;
                 }
                 stop_reject_purge_sent(fs);
                 return AICAM_ERROR_NO_MEMORY;
@@ -3592,7 +3644,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
             /* INSTANT = 即拍即传: JPEG still in RAM - attempt direct upload. */
             if (mode == CAPTURE_MODE_INSTANT) {
                 UPLOAD_LOG("storage full - INSTANT fallback to direct publish\r\n");
-                return direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result);
+                aicam_bool_t pub = AICAM_FALSE;
+                aicam_result_t dr = direct_publish_capture(jpeg_buffer, jpeg_size, meta_in, ai_result, &pub);
+                if (outcome) *outcome = pub ? UCC_OUTCOME_PUBLISHED : UCC_OUTCOME_LOST;
+                return dr;
             }
             stop_reject_purge_sent(fs);
             return AICAM_ERROR_NO_MEMORY;
@@ -3602,6 +3657,7 @@ aicam_result_t upload_coordinator_enqueue_capture(
 
     /* LOCAL_ONLY → persist into local/, no upload. */
     if (mode == CAPTURE_MODE_LOCAL_ONLY) {
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     }
 
@@ -3611,18 +3667,42 @@ aicam_result_t upload_coordinator_enqueue_capture(
     /* Dispatch */
     switch (mode) {
     case CAPTURE_MODE_INSTANT:
-        /* Sync attempt. Only on success do we kick a sweep of pending/ -
-         * a successful upload means the channel is up, so earlier-failed
-         * records are worth retrying now. On failure the channel is down
-         * and a sweep would just waste IO; leave pending/ untouched. */
+        /* Sync attempt. Kick a sweep of pending/ whenever the channel is
+         * PROVEN up: a fully confirmed record proves it (App 350 form), and
+         * since App 356 so does a publish rc>=0 whose 300 ms quick-confirm
+         * window timed out - the publish call itself just rode the link.
+         * On a publish FAILURE the channel is down and a sweep would just
+         * waste IO; leave pending/ untouched (App 350 form). */
         {
-            aicam_result_t r = upload_one_record(fs, id, ai_result);
-            UPLOAD_LOG("INSTANT upload_one_record=%d\r\n", r);
-            if (r == AICAM_OK) {
+            aicam_bool_t published = AICAM_FALSE;
+            /* App 355: SHORT confirm window on the foreground path - the
+             * blink (keyed on publish success, see upload_one_record) must
+             * never wait out a full puback budget; a slow/lost puback just
+             * leaves the record PENDING for the existing flush retransmit. */
+            aicam_result_t r = upload_one_record(fs, id, ai_result, &published,
+                                                 UPLOAD_CONFIRM_QUICK_MS);
+            UPLOAD_LOG("INSTANT upload_one_record=%d published=%d\r\n", r, published);
+            if (r == AICAM_OK || published) {
+                /* App 356 (upstream review): without this sweep an
+                 * unconfirmed record could strand in pending/ until the
+                 * NEXT capture - and a latched placement produces no next
+                 * capture until the document is removed and replaced. The
+                 * worker itself sleeps on osWaitForever, so the sweep must
+                 * be scheduled here. Bounded: do_flush_pass carries its
+                 * own per-record budget. */
                 upload_coordinator_kick();
             }
+            /* App 353/355: outcome carries the caller-facing truth:
+             * PUBLISHED (blink once, latch) / PENDING (persisted, publish
+             * failed or unconfirmed - latch, no blink, coordinator
+             * retransmits).  The legacy RETURN contract is kept for
+             * non-docsnap callers: a persisted photo returns AICAM_OK
+             * ("accepted, retransmit scheduled"); persistence failures
+             * return the real error above with outcome LOST. */
+            if (outcome) *outcome = published ? UCC_OUTCOME_PUBLISHED
+                                              : UCC_OUTCOME_PENDING;
+            return AICAM_OK;
         }
-        return AICAM_OK;
 
     case CAPTURE_MODE_BATCH: {
         uint32_t pending = count_state(fs, RECORD_STATE_PENDING);
@@ -3631,12 +3711,15 @@ aicam_result_t upload_coordinator_enqueue_capture(
         if (pending >= g_up.cfg.batch_count) {
             upload_coordinator_kick();
         }
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     }
     case CAPTURE_MODE_SCHEDULED:
         /* wake_scheduler handles flushing at configured minutes */
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     default:
+        if (outcome) *outcome = UCC_OUTCOME_PENDING;
         return AICAM_OK;
     }
 }
@@ -3730,6 +3813,8 @@ static aicam_result_t list_visitor(FS_Type_t fs, const char *id, void *user)
     if (t && cJSON_IsString(t)) snprintf(r->trigger, sizeof(r->trigger), "%s", t->valuestring);
     t = cJSON_GetObjectItem(meta, "last_error");
     if (t && cJSON_IsString(t)) snprintf(r->last_error, sizeof(r->last_error), "%s", t->valuestring);
+    t = cJSON_GetObjectItem(meta, "image_id");
+    if (t && cJSON_IsString(t)) snprintf(r->image_id, sizeof(r->image_id), "%s", t->valuestring);
     t = cJSON_GetObjectItem(meta, "inference_image");
     r->has_inference = (t && cJSON_IsString(t) && t->valuestring[0] != '\0');
 

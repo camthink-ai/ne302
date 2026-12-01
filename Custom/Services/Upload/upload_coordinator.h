@@ -58,10 +58,35 @@ service_state_t upload_coordinator_get_state(void);
  *        copied internally.
  *
  *        For mode==INSTANT, this call blocks until the upload completes (or
- *        fails into pending/), so caller can rely on AICAM_OK = "sent or
- *        queued for retry". For other modes it returns immediately after
+ *        fails into pending/) and @p outcome reports the real result:
+ *        AICAM_OK == CONFIRMED (this photo's PUBACK matched); a non-OK
+ *        return with outcome PENDING means the photo is persisted and will
+ *        be retransmitted; outcome LOST means neither persisted nor
+ *        delivered. For other modes it returns immediately after
  *        persisting.
  */
+/* App 355 (A final product ruling): three-state outcome for the docsnap
+ * blink/latch semantics.  The blink trigger is "the MQTT publish API
+ * returned success for THIS photo" - NOT the broker PUBACK (which the
+ * coordinator alone uses for its SENT bookkeeping and retransmit):
+ *   PUBLISHED -> photo persisted (or in-RAM direct) AND its publish call
+ *               succeeded -> docsnap latches the placement and blinks once;
+ *   PENDING   -> photo persisted but the publish failed / is unconfirmed
+ *               -> docsnap latches (no duplicate captures), does NOT blink;
+ *               the existing coordinator retransmit delivers it later;
+ *   LOST      -> neither persisted nor published -> docsnap does NOT latch;
+ *               the next valid detection retries.
+ * Every enqueue exit maps @p outcome, including the four direct-publish
+ * fast paths (storage NONE, storage-full STOP, count-cap fallbacks) where
+ * nothing is persisted, so a failed direct publish is LOST.  The outcome
+ * travels verbatim in system_capture_response_t.upload_outcome.
+ * The reliable transport (persist / PUBACK confirm / retransmit) is the
+ * coordinator's own business and is unchanged from the production-verified
+ * 350 behavior. */
+#define UCC_OUTCOME_LOST       (-1)  /* not persisted and not published */
+#define UCC_OUTCOME_PENDING     0   /* persisted, publish failed/unconfirmed */
+#define UCC_OUTCOME_PUBLISHED   1   /* THIS photo's publish call succeeded */
+
 aicam_result_t upload_coordinator_enqueue_capture(
     const uint8_t *jpeg_buffer,
     uint32_t jpeg_size,
@@ -71,7 +96,8 @@ aicam_result_t upload_coordinator_enqueue_capture(
     const mqtt_ai_result_t *ai_result,    /* may be NULL; for MQTT upload */
     const mqtt_image_metadata_t *meta_in, /* timestamp/trigger/size/etc */
     aicam_capture_trigger_t trigger,
-    wakeup_source_type_t wakeup_src);
+    wakeup_source_type_t wakeup_src,
+    int *outcome);                        /* optional out: UCC_OUTCOME_* */
 
 /* ==================== Queue Operations ==================== */
 
@@ -101,6 +127,14 @@ aicam_bool_t upload_coordinator_needs_network(void);
 
 /** Wake the worker to try draining pending uploads now (non-blocking). */
 aicam_result_t upload_coordinator_kick(void);
+
+/**
+ * @brief Run ONE synchronous flush pass over the pending backlog (App 355).
+ *        The background task normally drives flushing; this public entry
+ *        lets host regression tests and diagnostics exercise the REAL
+ *        do_flush_pass() call chain.  Bounded by the pass deadline.
+ */
+void upload_coordinator_flush_once(void);
 
 /** Block until the worker finishes its current pass or timeout expires. */
 aicam_result_t upload_coordinator_drain(uint32_t timeout_ms);
@@ -154,6 +188,7 @@ typedef struct {
     uint8_t  retry_count;
     char     trigger[16];           /* "pir" "button" ... */
     char     last_error[64];        /* may be empty */
+    char     image_id[64];          /* MQTT image id from meta (docsnap ack recovery) */
     aicam_bool_t has_inference;
 } record_info_t;
 

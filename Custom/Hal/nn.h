@@ -59,6 +59,8 @@ typedef struct {
     uint32_t input_width;             // input width
     uint32_t input_height;            // input height
     uint32_t input_channels;          // input channels
+    uint32_t output_width;            // output[0] width (0 = scalar/vector output, not a W*H map)
+    uint32_t output_height;           // output[0] height
     uint32_t model_size;              // model size(bytes)
     uintptr_t model_ptr;              // model pointer
     uintptr_t config_ptr;             // model config pointer
@@ -268,6 +270,14 @@ int nn_unload_model(void);
 int nn_get_model_input_buffer(uint8_t **buffer, uint32_t *size);
 
 /*
+* description: query whether current model expects float32 input
+*              (true: caller must convert camera RGB888 u8 to BGR f32 /255
+*               before calling nn_inference_frame; false: u8 direct feed)
+* output: true if model input data_type is float32
+*/
+bool nn_model_input_is_float32(void);
+
+/*
 * description: get model output buffer
 * input: buffer pointer, buffer size
 * output: 0 success, -1 failed
@@ -305,6 +315,8 @@ int nn_stop_inference(void);
 * output: 0 success, -1 failed
 */
 int nn_inference_frame(uint8_t *input_data, uint32_t input_size, nn_result_t *result);
+
+
 
 /*
 * description: set confidence threshold for postprocess
