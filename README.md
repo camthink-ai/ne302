@@ -3,14 +3,14 @@
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![Platform](https://img.shields.io/badge/platform-STM32N6570-blue)]()
 [![License](https://img.shields.io/badge/license-Proprietary-red)]()
-[![Version](https://img.shields.io/badge/version-4.3.1-blue)]()
-[![Changelog](https://img.shields.io/badge/changelog-v4.3.1-green)]()
+[![Version](https://img.shields.io/badge/version-4.3.2-blue)]()
+[![Changelog](https://img.shields.io/badge/changelog-v4.3.2-green)]()
 
 > **38 × 38 mm AI camera module** built on the STM32N657 — ST's first MCU with a dedicated Neural Processing Unit (NPU). Real-time vision, always-on wake, and wireless connectivity in a compact, production-ready form factor.
 
-> 📋 **[Change Log](Docs/NE302_v4.3.1_ChangeLog.md)** — see what's new in v4.3.1
+> 📋 **[Change Log](documentation/release/v4.3.2/NE302_v4.3.2_ChangeLog.md)** · **[Release Note](documentation/release/v4.3.2/NE302_v4.3.2_ReleaseNote.md)** · **[OTA Guide](documentation/release/v4.3.2/NE302_v4.3.2_OTA_Update_Guide.md)** · **[USB Flash Guide](documentation/release/v4.3.2/NE302_v4.3.2_USB_Flash_Guide.md)** — v4.3.2
 
-![NE302](Docs/images/mini_all_board_1.png)
+![NE302](documentation/hardware/images/mini_all_board_1.png)
 
 ---
 
@@ -29,7 +29,7 @@
 
 The NE302 is a **two-board solution** — a Main Board (8-layer, 38 × 38 mm) carrying all core processing, and an Interface Board (4-layer) that breaks out power, debug, and storage. The camera sensor is soldered directly on-board.
 
-![NE302 — Main Board & Interface Board](Docs/images/mini_all_board_2.png)
+![NE302 — Main Board & Interface Board](documentation/hardware/images/mini_all_board_2.png)
 
 ### Main Board
 
@@ -49,22 +49,23 @@ The NE302 is a **two-board solution** — a Main Board (8-layer, 38 × 38 mm) ca
 | Feature | Detail |
 |---------|--------|
 | **Power** | USB Type-C (5 V) |
-| **Debug** | N6-STLINK, U0-STLINK (dual SWD) |
-| **Console** | U6-UART serial (baud 921600) |
+| **Debug** | N6_STLINK, U0-STLINK (dual SWD) |
+| **Console** | N6_UART serial (baud 921600) |
 | **Storage** | MicroSD (TF) card slot |
-| **Boot Control** | N6-BOOT & U0-BOOT DIP switches |
+| **IR-CUT** | IR-CUT connector (J9) |
+| **Boot Control** | N6-BOOT1 (SWD flash) & N6-BOOT0 (USB DFU download) DIP switches |
 
-![Interface Board Pinout](Docs/images/mini_interface_board_labeling_1.png)
+<img src="documentation/hardware/images/mini_interface_board_labeling_1.png" alt="Interface Board Pinout" width="480" />
 
 | Label | Function |
 |-------|----------|
-| **N6-STLINK** | STM32N6 debug & flash (SWD) |
+| **N6_STLINK** | STM32N6 debug & flash (SWD) |
 | **U0-STLINK** | STM32U0 debug & flash (SWD) |
-| **U6-UART** | STM32N6 serial console |
-| **N6-BOOT** | STM32N6 boot mode (ON = flash mode) |
-| **U0-BOOT** | STM32U0 boot mode (ON = flash mode) |
+| **N6_UART** | STM32N6 serial console |
+| **N6-BOOT1 (SW1-1)** | STM32N6 SWD boot mode (`ON` = ST-Link / SWD flash mode) |
+| **N6-BOOT0 (SW1-2)** | STM32N6 USB DFU boot mode (`ON` = USB one-click download mode; replaces legacy `U0-BOOT0` — U0 BOOT0 is no longer brought out) |
 
-> ⚠️ After flashing, return boot switches to **OFF** and power-cycle or press RESET to run.
+> ⚠️ After flashing, return boot switches to **OFF** and power-cycle or press RESET to run. On earlier interface board revisions, PCB silkscreen next to switch `2` may still read `U0-BOOT0`, which is now wired to **N6-BOOT0** for USB DFU flashing.
 
 ### What's Included
 
@@ -157,12 +158,13 @@ Source Code
 
 ### Before Flashing
 
-> ⚠️ **Always set the boot switch for the target MCU before powering on or resetting the board.**
+> ⚠️ **Always set the boot switch for the target mode before powering on or resetting the board.**
 >
-> | Target | ST-Link Port | Boot Switch | Procedure |
-> |--------|-------------|-------------|-----------|
-> | **STM32N6** (FSBL / App / Web / Model) | N6-STLINK | **N6-BOOT → ON** | Set switch, power-cycle, flash, set switch OFF, power-cycle to run |
-> | **STM32U0** (WakeCore) | U0-STLINK | **U0-BOOT → ON** | Set switch, power-cycle, flash, set switch OFF, power-cycle to run |
+> | Target | Interface | Boot Switch | Procedure |
+> |--------|-----------|-------------|-----------|
+> | **STM32N6** (FSBL / App / Web / Model — ST-Link) | N6_STLINK | **N6-BOOT1 (SW1-1) → ON** | Set switch, power-cycle, flash via ST-Link, set switch OFF, power-cycle to run |
+> | **STM32N6** (One-Click Full Flash — USB DFU) | USB Type-C | **N6-BOOT0 (SW1-2) → ON** | Set switch, connect USB & power-cycle, run `make usb-flash`, set switch OFF, power-cycle to run |
+> | **STM32U0** (WakeCore — ST-Link) | U0-STLINK | *(No BOOT switch)* | Connect U0-STLINK and flash directly via SWD (`U0 BOOT0` is no longer brought out) |
 
 ### Common Commands
 
@@ -192,8 +194,9 @@ make model STEDGEAI_VARIANT=3.0   # requires matching stedgeai + STEDGEAI_CORE_D
 
 # ── Build & Flash  ───────────────────────────────────────
 make                  # Build all (unsigned, not flashable)
-make flash            # Build, sign, package & flash all (N6)
-make flash-wakecore   # Flash WakeCore (U0)
+make flash            # Build, sign, package & flash all (N6 via ST-Link)
+make usb-flash        # Build, sign, package & flash all (N6 via USB DFU, N6-BOOT0 ON)
+make flash-wakecore   # Flash WakeCore (U0 via ST-Link)
 
 # ── Per-component ───────────────────────────────────────
 make flash-fsbl       # FSBL (sign → flash)
@@ -227,7 +230,7 @@ ne302/
 ├── Web/                    # Preact + TypeScript web frontend
 ├── Model/                  # AI model files & conversion scripts
 ├── Script/                 # Build, flash, packaging, and CI scripts
-├── Docs/                   # Documentation & datasheets
+├── documentation/          # Documentation, release notes & datasheets
 ├── Hardware/               # Board schematics, layout, BOM
 ├── Custom/                 # Third-party libraries (lwIP, mbedTLS, etc.)
 ├── Drivers/                # STM32N6xx HAL & LL drivers

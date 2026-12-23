@@ -55,6 +55,7 @@ typedef struct {
 } mem_module_t;
 
 static mem_module_t g_mem_module = {0};
+static volatile uint32_t g_mem_lock_fail_count = 0;
 
 #define MEM_LOCK(handle) osMutexAcquire(handle->mtx_id, osWaitForever)
 #define MEM_UNLOCK(handle) osMutexRelease(handle->mtx_id)
@@ -93,9 +94,13 @@ static void *mem_pool_alloc(mem_handle_t handle, size_t size)
     if (handle == NULL) {
         return NULL;
     }
-    void *p = NULL;
-    MEM_LOCK(handle);
-    p = ngx_slab_alloc(handle->pool, size);
+    if (MEM_LOCK(handle) != osOK) {
+        /* Refuse unlocked slab access (e.g. accidental call from ISR where
+         * osMutexAcquire returns osErrorISR without locking). */
+        g_mem_lock_fail_count++;
+        return NULL;
+    }
+    void *p = ngx_slab_alloc(handle->pool, size);
     MEM_UNLOCK(handle);
 
     return p;
@@ -106,9 +111,11 @@ static void *mem_pool_alloc_aligned(mem_handle_t handle, size_t size, size_t ali
     if (handle == NULL) {
         return NULL;
     }
-    void *p = NULL;
-    MEM_LOCK(handle);
-    p = ngx_slab_alloc_aligned(handle->pool, size, alignment);
+    if (MEM_LOCK(handle) != osOK) {
+        g_mem_lock_fail_count++;
+        return NULL;
+    }
+    void *p = ngx_slab_alloc_aligned(handle->pool, size, alignment);
     MEM_UNLOCK(handle);
 
     return p;
@@ -119,9 +126,11 @@ static int32_t mem_pool_free(mem_handle_t handle, void *p)
     if (handle == NULL) {
         return -1;
     }
-    int32_t ret = 0;
-    MEM_LOCK(handle);
-    ret = ngx_slab_free(handle->pool, p);
+    if (MEM_LOCK(handle) != osOK) {
+        g_mem_lock_fail_count++;
+        return -1;
+    }
+    int32_t ret = ngx_slab_free(handle->pool, p);
     MEM_UNLOCK(handle);
 
     return ret;
@@ -132,7 +141,9 @@ static void mem_pool_stat(mem_handle_t handle)
     if (handle == NULL) {
         return;
     }
-    MEM_LOCK(handle);
+    if (MEM_LOCK(handle) != osOK) {
+        return;
+    }
     ngx_slab_stat(handle->pool, NULL);
     MEM_UNLOCK(handle);
 }
@@ -415,6 +426,7 @@ bool hal_mem_is_initialized(void)
 }
 
 /* Command handler for slab memory pool testing */
+#if ENABLE_DEBUG_CLI
 static int hal_mem_slab_cmd(int argc, char *argv[])
 {
     if (argc < 2) {
@@ -428,6 +440,9 @@ static int hal_mem_slab_cmd(int argc, char *argv[])
     if (strcmp(cmd, "status") == 0) {
         mem_pool_status(g_internal_mem_handle);
         mem_pool_status(g_external_mem_handle);
+        if (g_mem_lock_fail_count > 0) {
+            LOG_SIMPLE("Slab lock failures (ISR/invalid context): %lu\r\n", (unsigned long)g_mem_lock_fail_count);
+        }
     } else if (strcmp(cmd, "validate") == 0) {
         LOG_SIMPLE("Internal pool validate: %d\r\n", mem_pool_validate(g_internal_mem_handle));
         LOG_SIMPLE("External pool validate: %d\r\n", mem_pool_validate(g_external_mem_handle));
@@ -466,6 +481,7 @@ static void hal_mem_cmd_register(void)
 {
     debug_cmdline_register(mem_cmd_table, sizeof(mem_cmd_table) / sizeof(mem_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /* Device operations for slab memory module */
 static int hal_mem_module_ioctl(void *priv, unsigned int cmd, unsigned char *ubuf, unsigned long arg)
@@ -550,7 +566,9 @@ void hal_mem_register(void)
     dev->priv_data = &g_mem_module;
 
     device_register(g_mem_module.dev);
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback("mpool", hal_mem_cmd_register);
+#endif
 
     // printf("Memory module registered\r\n");
 }

@@ -20,6 +20,8 @@
 #include "rtsp_service.h"
 #include "webhook_service.h"
 #include "upload_coordinator.h"
+#include "ble_prov_service.h"
+#include "remote_cmd.h"
 #include "Services/Video/video_stream_hub.h"
 #include "cmsis_os2.h"
 
@@ -270,6 +272,21 @@ static const service_module_t g_service_registry[] = {
         .depends_count = 1
     },
     {
+        .name = "remote_cmd",
+        .state = SERVICE_STATE_UNINITIALIZED,
+        .init_func = remote_cmd_init,
+        .start_func = remote_cmd_start,
+        .stop_func = remote_cmd_stop,
+        .deinit_func = remote_cmd_deinit,
+        .get_state_func = remote_cmd_get_state,
+        .config = NULL,
+        .auto_start = AICAM_TRUE,
+        .init_priority = 12,
+        .required_in_low_power = AICAM_TRUE,
+        .depends_on = {""},
+        .depends_count = 0
+    },
+    {
         .name = "upload_coordinator",
         .state = SERVICE_STATE_UNINITIALIZED,
         .init_func = upload_coordinator_init,
@@ -286,6 +303,23 @@ static const service_module_t g_service_registry[] = {
          * Runtime channel/sd probes gracefully tolerate "not ready" → false. */
         .depends_on = {},
         .depends_count = 0
+    },
+    {
+        .name = "ble_prov_service",
+        .state = SERVICE_STATE_UNINITIALIZED,
+        .init_func = ble_prov_service_init,
+        .start_func = ble_prov_service_start,
+        .stop_func = ble_prov_service_stop,
+        .deinit_func = ble_prov_service_deinit,
+        .get_state_func = ble_prov_service_get_state,
+        .config = NULL,
+        .auto_start = AICAM_TRUE,
+        /* After device_service (3): its start owns the button callbacks, which
+         * the BLE window's double click routes through. */
+        .init_priority = 12,
+        .required_in_low_power = AICAM_FALSE,
+        .depends_on = {"communication_service"},   // BLE rides on the Wi-Fi chip
+        .depends_count = 1
     }
 };
 
@@ -668,6 +702,13 @@ aicam_result_t service_start(void)
      * web - must come up, so we never skip communication there. */
     aicam_bool_t need_network = upload_coordinator_needs_network();
     aicam_bool_t essential_only = system_service_requires_only_essential_services(current_wakeup_source);
+    /* OTA boot_confirmed must bring MQTT up even if upload would skip — but
+     * only on LP essential-only wakes that would otherwise skip networking, so
+     * full-speed boots or already-networked wakes never consume wake_tries. */
+    if (current_power_mode == POWER_MODE_LOW_POWER && essential_only && !need_network &&
+        remote_cmd_ota_pending_should_wake()) {
+        need_network = AICAM_TRUE;
+    }
     aicam_bool_t skip_network_services =
         (current_power_mode == POWER_MODE_LOW_POWER) && essential_only && !need_network;
     g_network_services_skipped = skip_network_services;   /* read by system_service at sleep time */
@@ -1302,8 +1343,37 @@ aicam_result_t service_set_netif_all_failed(aicam_bool_t failed)
     return AICAM_OK;
 }
 
+aicam_result_t service_set_event_flags(uint32_t flags, aicam_bool_t set)
+{
+    if (!g_service_ready_flags) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    if (flags == 0) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+
+    uint32_t result = set ? osEventFlagsSet(g_service_ready_flags, flags)
+                          : osEventFlagsClear(g_service_ready_flags, flags);
+    if (result & osFlagsError) {
+        return AICAM_ERROR;
+    }
+    return AICAM_OK;
+}
+
+aicam_bool_t service_wait_event_quiet(uint32_t flags, aicam_bool_t wait_all, uint32_t timeout_ms)
+{
+    if (!g_service_ready_flags || flags == 0) {
+        return AICAM_FALSE;
+    }
+
+    uint32_t option = (wait_all ? osFlagsWaitAll : osFlagsWaitAny) | osFlagsNoClear;
+    uint32_t result = osEventFlagsWait(g_service_ready_flags, flags, option, timeout_ms);
+    return ((result & osFlagsError) == 0U) ? AICAM_TRUE : AICAM_FALSE;
+}
+
 /* ==================== Debug Helper Functions ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief Debug helper: Print current service ready flags status
  */
@@ -1343,3 +1413,6 @@ void service_debug_register_commands(void)
         debug_register_commands(&service_debug_cmd_table[i], 1);
     }
 }
+#else
+void service_debug_register_commands(void) {}
+#endif /* ENABLE_DEBUG_CLI */

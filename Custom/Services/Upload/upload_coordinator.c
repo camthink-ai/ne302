@@ -17,6 +17,10 @@
  * count/list O(days) file reads instead of O(records) opendir, and eliminates
  * expensive LittleFS renames on every upload. The .json retains a `state`
  * field only so the index can be rebuilt from disk if the manifest is lost.
+ *
+ * Records captured while the clock was never synced (id ts==0) bucket under
+ * 1970-01-01/00 (TS0_DATE/TS0_HOUR) - a real date name so they stay visible
+ * to every manifest consumer; see date_dir_from_id.
  */
 
 #include "upload_coordinator.h"
@@ -142,6 +146,10 @@ _Static_assert(IDX_ENTRY_SIZE == 36, "cap_idx_entry_t must be 36 bytes");
  * (avoiding the write-fail→cleanup→retry cycle and the lfs_file_write-on-full
  * hang every wake). Written only on state change (infrequent → negligible wear). */
 #define NVS_KEY_UPLOAD_STORAGE_FULL  "up_stor_full"
+
+/* Persisted id-sequence base for captures taken while the clock is unsynced
+ * (ts==0) - see next_seq0(). */
+#define NVS_KEY_UPLOAD_SEQ0  "up_seq0"
 
 /* Max wait for SD media to finish opening before a capture-store attempt.
  * sdProcess opens the media asynchronously; on a cold boot the first capture
@@ -284,11 +292,38 @@ static uint32_t next_seq(void)
 {
     /* RAM-only counter - resets to 0 on each cold boot (wake). Different wakes
      * have different timestamps (minutes apart), so cross-boot id collision is
-     * impossible. Within a single wake, the counter increments for same-second
-     * captures (e.g. PIR + button simultaneously). No NVS write - eliminates
-     * per-capture flash wear that the previous NVS-persisted counter caused. */
+     * impossible - EXCEPT while the clock has never been synced (ts==0 on
+     * every wake); that path uses next_seq0() instead. Within a single wake,
+     * the counter increments for same-second captures (e.g. PIR + button
+     * simultaneously). No NVS write - eliminates per-capture flash wear that
+     * the previous NVS-persisted counter caused. */
     static uint32_t s = 0;
     return ++s;
+}
+
+/* Sequence for ts==0 captures (clock never synced). next_seq()'s no-collision
+ * argument breaks there: every wake would re-mint cap_00000000_00001, so a
+ * later wake's persist overwrote the earlier one's files (fopen "w" truncates)
+ * and manifest dedup collapsed both entries - silently losing every earlier
+ * pre-sync capture. This variant reserves a block of ids in NVS once per wake
+ * (first unsynced capture): a pre-sync capture burst costs at most one small
+ * NVS write per wake, and fully time-synced operation pays nothing. */
+#define SEQ0_RESERVE  1024u
+static uint32_t next_seq0(void)
+{
+    static uint32_t s_base = 0;
+    static uint32_t s_used = SEQ0_RESERVE;   /* force reservation on first call */
+    if (s_used >= SEQ0_RESERVE) {
+        uint32_t v = 0;
+        if (storage_nvs_read(NVS_USER, NVS_KEY_UPLOAD_SEQ0, &v, sizeof(v)) <= 0)
+            v = 0;
+        s_base = v;
+        s_used = 0;
+        uint32_t next = v + SEQ0_RESERVE;
+        (void)storage_nvs_write(NVS_USER, NVS_KEY_UPLOAD_SEQ0, &next, sizeof(next));
+    }
+    s_used++;
+    return s_base + s_used;
 }
 
 static const char *trigger_str(aicam_capture_trigger_t t)
@@ -332,30 +367,37 @@ static unsigned long ts_from_id(const char *id)
     return ts;
 }
 
+/* Bucket for records whose id carries no usable time (ts==0 - captured while
+ * the clock was never synced, or an unparseable id): gmtime(0) = 1970-01-01,
+ * hour 00. A valid YYYY-MM-DD/HH name is REQUIRED: enumerate_date_files only
+ * accepts date-shaped names, so the old "unknown" fallback made these records
+ * invisible to flush/list/count/cleanup forever (first-boot captures were
+ * written to disk but never uploaded - the "captures silently not saved"
+ * bug). 1970-01-01 also sorts oldest, so wrap cleanup evicts them first. */
+#define TS0_DATE "1970-01-01"
+#define TS0_HOUR "00"
+
 /* Format a record id's timestamp as a UTC date directory name "YYYY-MM-DD".
- * On parse failure returns "unknown" so the record still lands somewhere
- * deterministic and listable. */
+ * ts==0 maps to the TS0_DATE bucket (see above) - not "unknown". */
 static void date_dir_from_id(const char *id, char *out, size_t n)
 {
     if (!out || n == 0) return;
     unsigned long ts = ts_from_id(id);
-    if (ts == 0) { snprintf(out, n, "unknown"); return; }
-    time_t t = (time_t)ts;
+    time_t t = (time_t)ts;               /* gmtime(0) = 1970-01-01 */
     struct tm *tmv = gmtime(&t);
-    if (!tmv) { snprintf(out, n, "unknown"); return; }
+    if (!tmv) { snprintf(out, n, TS0_DATE); return; }
     strftime(out, n, "%Y-%m-%d", tmv);
 }
 
 /* Format a record id's timestamp as a UTC hour directory "HH" (zero-padded so
- * lexicographic readdir order == chronological). "unknown" on parse failure. */
+ * lexicographic readdir order == chronological). ts==0 maps to TS0_HOUR. */
 static void hour_dir_from_id(const char *id, char *out, size_t n)
 {
     if (!out || n == 0) return;
     unsigned long ts = ts_from_id(id);
-    if (ts == 0) { snprintf(out, n, "unknown"); return; }
-    time_t t = (time_t)ts;
+    time_t t = (time_t)ts;               /* gmtime(0) hour = 00 */
     struct tm *tmv = gmtime(&t);
-    if (!tmv) { snprintf(out, n, "unknown"); return; }
+    if (!tmv) { snprintf(out, n, TS0_HOUR); return; }
     strftime(out, n, "%H", tmv);
 }
 
@@ -2233,20 +2275,18 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
     int msg_id = -1;
 
     if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-        const uint32_t threshold = 1024u * 1024u;
-
         /* Load AI result from persisted file if present */
         mqtt_ai_result_t ai_from_disk;
+        aicam_bool_t ai_owned = AICAM_FALSE;
         const mqtt_ai_result_t *ai_ptr = NULL;
         if (load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
             ai_ptr = &ai_from_disk;
+            ai_owned = AICAM_TRUE;
         }
 
-        int rc;
-        if (m.size < threshold) {
-            rc = mqtt_service_publish_image_with_ai(NULL, jpeg, jpeg_size, &m, ai_ptr);
-        } else {
-            rc = mqtt_service_publish_image_chunked(NULL, jpeg, jpeg_size, &m, ai_ptr, 100 * 1024);
+        int rc = mqtt_service_publish_image_auto(NULL, jpeg, jpeg_size, &m, ai_ptr, 0);
+        if (ai_owned) {
+            mqtt_service_release_ai_result(&ai_from_disk);
         }
         if (rc >= 0) {
             msg_id = rc;
@@ -2273,7 +2313,7 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
 
 /* Load persisted AI result from disk. Returns AICAM_OK and fills *out if the
  * ai_result JSON file exists and can be parsed into nn_result_t. Caller must
- * free *out with buffer_free. */
+ * release *out with mqtt_service_release_ai_result(). */
 static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                                                mqtt_ai_result_t *out)
 {
@@ -2314,7 +2354,9 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                         cJSON *cy = cJSON_GetObjectItem(d, "y");
                         cJSON *cw = cJSON_GetObjectItem(d, "width");
                         cJSON *ch = cJSON_GetObjectItem(d, "height");
-                        cJSON *cc = cJSON_GetObjectItem(d, "conf");
+                        /* Writer uses "confidence"; accept legacy "conf" too */
+                        cJSON *cc = cJSON_GetObjectItem(d, "confidence");
+                        if (!cc) cc = cJSON_GetObjectItem(d, "conf");
                         cJSON *ccls = cJSON_GetObjectItem(d, "class_name");
                         if (cx) nn.od.detects[i].x = (float)cx->valuedouble;
                         if (cy) nn.od.detects[i].y = (float)cy->valuedouble;
@@ -2347,12 +2389,20 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
                         cJSON *cy = cJSON_GetObjectItem(p, "y");
                         cJSON *cw = cJSON_GetObjectItem(p, "width");
                         cJSON *ch = cJSON_GetObjectItem(p, "height");
-                        cJSON *cc = cJSON_GetObjectItem(p, "conf");
+                        cJSON *cc = cJSON_GetObjectItem(p, "confidence");
+                        if (!cc) cc = cJSON_GetObjectItem(p, "conf");
+                        cJSON *ccls = cJSON_GetObjectItem(p, "class_name");
                         if (cx) nn.mpe.detects[i].x = (float)cx->valuedouble;
                         if (cy) nn.mpe.detects[i].y = (float)cy->valuedouble;
                         if (cw) nn.mpe.detects[i].width = (float)cw->valuedouble;
                         if (ch) nn.mpe.detects[i].height = (float)ch->valuedouble;
                         if (cc) nn.mpe.detects[i].conf = (float)cc->valuedouble;
+                        if (ccls && cJSON_IsString(ccls)) {
+                            size_t clen = strlen(ccls->valuestring) + 1;
+                            nn.mpe.detects[i].class_name = (char *)buffer_calloc(1, clen);
+                            if (nn.mpe.detects[i].class_name)
+                                memcpy(nn.mpe.detects[i].class_name, ccls->valuestring, clen);
+                        }
                     }
                     nn.mpe.nb_detect = (uint8_t)n;
                     nn.is_valid = 1;
@@ -2362,14 +2412,16 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
     }
     cJSON_Delete(json);
 
-    if (!nn.is_valid) return AICAM_ERROR;
+    if (!nn.is_valid) {
+        nn_result_release(&nn);
+        return AICAM_ERROR;
+    }
 
-    /* Build mqtt_ai_result_t with default model info.
-     * NOTE: mqtt_service_init_ai_result does a shallow memcpy of nn_result_t,
-     * so the detects/class_name pointers are now owned by *out. Do NOT free
-     * the arrays here — the caller stack-lifetime outlives the MQTT call. */
-    mqtt_service_init_ai_result(out, &nn, NULL, NULL, 0);
-    return AICAM_OK;
+    /* mqtt_service_init_ai_result deep-copies into *out; release the parse
+     * scratch so ownership lives solely in *out. */
+    aicam_result_t ir = mqtt_service_init_ai_result(out, &nn, NULL, NULL, 0);
+    nn_result_release(&nn);
+    return ir;
 }
 
 /* Webhook serial path: load + push + wait_pending + move/retry. */
@@ -2396,15 +2448,21 @@ static aicam_result_t upload_one_record_webhook(FS_Type_t fs, const char *id)
     if (webhook_service_is_enabled()) {
         /* Load AI result from persisted file if present */
         mqtt_ai_result_t ai_from_disk;
+        aicam_bool_t ai_owned = AICAM_FALSE;
         const mqtt_ai_result_t *ai_ptr = NULL;
         if (load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
             ai_ptr = &ai_from_disk;
+            ai_owned = AICAM_TRUE;
         }
 
         uint8_t *copy = (uint8_t *)buffer_calloc(1, jpeg_size);
         if (copy) {
             memcpy(copy, jpeg, jpeg_size);
             aicam_result_t pr = webhook_service_push_capture(copy, jpeg_size, &m, ai_ptr);
+            if (ai_owned) {
+                mqtt_service_release_ai_result(&ai_from_disk);
+                ai_owned = AICAM_FALSE;
+            }
             if (pr == AICAM_OK) {
                 result = (webhook_service_wait_pending(30000) == AICAM_OK) ? AICAM_OK : AICAM_ERROR;
             } else {
@@ -2412,6 +2470,9 @@ static aicam_result_t upload_one_record_webhook(FS_Type_t fs, const char *id)
                 result = AICAM_ERROR;
             }
         } else {
+            if (ai_owned) {
+                mqtt_service_release_ai_result(&ai_from_disk);
+            }
             result = AICAM_ERROR_NO_MEMORY;
         }
     } else {
@@ -2527,7 +2588,7 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                 cJSON_Delete(meta);
                 return AICAM_ERROR_UNAVAILABLE;
             }
-            if (mqtt_service_is_running()) {
+            if (mqtt_service_is_running() && !mqtt_service_is_connected()) {
                 (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, wait_ms);
             }
         }
@@ -2542,22 +2603,20 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
             return AICAM_OK;
         }
         if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-            const uint32_t threshold = 1024u * 1024u;
-
             /* AI result: use caller-provided, or load from persisted file */
             mqtt_ai_result_t ai_from_disk;
+            aicam_bool_t ai_owned = AICAM_FALSE;
             const mqtt_ai_result_t *ai_ptr = ai_result_in;
             if (!ai_ptr) {
                 if (load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
                     ai_ptr = &ai_from_disk;
+                    ai_owned = AICAM_TRUE;
                 }
             }
 
-            int rc;
-            if (m.size < threshold) {
-                rc = mqtt_service_publish_image_with_ai(NULL, jpeg, m.size, &m, ai_ptr);
-            } else {
-                rc = mqtt_service_publish_image_chunked(NULL, jpeg, m.size, &m, ai_ptr, 100 * 1024);
+            int rc = mqtt_service_publish_image_auto(NULL, jpeg, m.size, &m, ai_ptr, 0);
+            if (ai_owned) {
+                mqtt_service_release_ai_result(&ai_from_disk);
             }
             if (rc >= 0) {
                 /* publish_image_with_ai just queues the message - wait for the
@@ -2799,7 +2858,19 @@ static void do_flush_pass(void)
                 aicam_result_t pr = record_publish_mqtt(fs, ids[i], &mid);
                 if (pr == AICAM_OK) {
                     int am = 0;
-                    if (mqtt_service_get_acked_msg_id(&am, FLUSH_ACK_TIMEOUT_MS) == AICAM_OK) {
+                    aicam_bool_t matched = AICAM_FALSE;
+                    uint64_t ack_dl = rtc_get_uptime_ms() + FLUSH_ACK_TIMEOUT_MS;
+                    while (rtc_get_uptime_ms() < ack_dl) {
+                        uint64_t rem = ack_dl - rtc_get_uptime_ms();
+                        if (mqtt_service_get_acked_msg_id(&am, (uint32_t)rem) != AICAM_OK) {
+                            break;
+                        }
+                        if (am == -1 || am == mid) {
+                            matched = AICAM_TRUE;
+                            break;
+                        }
+                    }
+                    if (matched) {
                         (void)move_record(fs, ids[i], RECORD_STATE_PENDING, RECORD_STATE_SENT);
                         ctx.successes++;
                     } else { record_mark_failed(fs, ids[i], "ack_timeout"); ctx.failures++; }
@@ -3073,6 +3144,7 @@ aicam_result_t upload_coordinator_start(void)
     if (!g_up.initialized) return AICAM_ERROR_NOT_INITIALIZED;
     if (g_up.running) return AICAM_OK;
 
+    (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE);
     g_up.running = AICAM_TRUE;
     osThreadAttr_t attr = {
         .name = "upload_co",
@@ -3108,15 +3180,41 @@ aicam_result_t upload_coordinator_stop(void)
 {
     if (!g_up.running) return AICAM_OK;
 
+    g_up.running = AICAM_FALSE;
+    (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_TRUE);
     upload_event_t ev = EV_SHUTDOWN;
     osMessageQueuePut(g_up.queue, &ev, 0, 0);
 
-    if (g_up.task_handle) {
-        osThreadJoin(g_up.task_handle);
-        osThreadTerminate(g_up.task_handle);
-        g_up.task_handle = NULL;
+    osThreadId_t task = g_up.task_handle;
+    g_up.task_handle = NULL;
+    if (task && task != osThreadGetId()) {
+        /* Detached threads cannot use osThreadJoin() (returns osErrorResource
+         * immediately on ThreadX CMSIS-RTOS2). Poll state cooperatively so
+         * in-flight socket/FS calls finish before reaping the TCB. */
+        uint32_t t0 = osKernelGetTickCount();
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - t0) < 5000U) {
+            osThreadState_t st = osThreadGetState(task);
+            if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                exited = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("upload coordinator task did not exit within 5000ms, force-terminating");
+        }
+        osThreadTerminate(task);
     }
-    g_up.running = AICAM_FALSE;
+    /* Drain any leftover queued events (including unconsumed EV_SHUTDOWN if
+     * upload_task exited via SERVICE_EVENT_UPLOAD_STOP before reaching
+     * osMessageQueueGet) so a subsequent upload_coordinator_start() starts
+     * cleanly (start() re-kicks pending records). */
+    if (g_up.queue) {
+        upload_event_t stale_ev;
+        while (osMessageQueueGet(g_up.queue, &stale_ev, NULL, 0) == osOK) {}
+    }
+    (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE);
     g_up.state = SERVICE_STATE_INITIALIZED;
     return AICAM_OK;
 }
@@ -3242,9 +3340,10 @@ static aicam_result_t wait_for_upload_channel(uint32_t timeout_ms)
         if (!webhook_service_is_enabled()) return AICAM_ERROR_UNAVAILABLE;
         if (!(service_get_ready_flags() & SERVICE_READY_STA)) {
             (void)service_wait_for_ready(
-                SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED,
+                SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP,
                 AICAM_FALSE, timeout_ms);
-            if (service_get_ready_flags() & SERVICE_READY_NETIF_ALL_FAILED)
+            if (!g_up.running ||
+                (service_get_ready_flags() & (SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP)))
                 return AICAM_ERROR_UNAVAILABLE;
         }
         return AICAM_OK;
@@ -3256,16 +3355,18 @@ static aicam_result_t wait_for_upload_channel(uint32_t timeout_ms)
     UPLOAD_LOG("wait_channel: MQTT not ready, waiting up to %lu ms...\r\n",
            (unsigned long)timeout_ms);
     (void)service_wait_for_ready(
-        SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED,
+        SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP,
         AICAM_FALSE, timeout_ms);
-    if (service_get_ready_flags() & SERVICE_READY_NETIF_ALL_FAILED) {
-        UPLOAD_LOG("wait_channel: all netifs failed, aborting\r\n");
+    if (!g_up.running ||
+        (service_get_ready_flags() & (SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP))) {
+        UPLOAD_LOG("wait_channel: all netifs failed or stopping, aborting\r\n");
         return AICAM_ERROR_UNAVAILABLE;
     }
-    if (mqtt_service_is_running()) {
-        (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, timeout_ms);
+    if (g_up.running && mqtt_service_is_running() && !mqtt_service_is_connected()) {
+        (void)service_wait_event_quiet(
+            MQTT_NET_CONNECTED | SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE, timeout_ms);
     }
-    return (mqtt_service_is_running() && mqtt_service_is_connected())
+    return (g_up.running && mqtt_service_is_running() && mqtt_service_is_connected())
            ? AICAM_OK : AICAM_ERROR_TIMEOUT;
 }
 
@@ -3376,21 +3477,28 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
                 UPLOAD_LOG("direct publish: all netifs failed, aborting\r\n");
                 return AICAM_ERROR_UNAVAILABLE;
             }
-            if (mqtt_service_is_running()) {
+            if (mqtt_service_is_running() && !mqtt_service_is_connected()) {
                 (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, wait_ms);
             }
         }
         if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-            const uint32_t threshold = 1024u * 1024u;
-            int rc = (jpeg_size < threshold)
-                ? mqtt_service_publish_image_with_ai(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result)
-                : mqtt_service_publish_image_chunked(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result, 100 * 1024);
+            int rc = mqtt_service_publish_image_auto(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result, 0);
             if (rc >= 0) {
                 uint32_t puback_timeout = 5000 + (jpeg_size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;
                 r = (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK)
                     ? AICAM_OK : AICAM_ERROR;
+                if (r != AICAM_OK) {
+                    LOG_SVC_WARN("direct publish: MQTT puback wait failed (size=%lu)",
+                                 (unsigned long)jpeg_size);
+                }
+            } else {
+                LOG_SVC_WARN("direct publish: MQTT publish failed (rc=%d, size=%lu)",
+                             rc, (unsigned long)jpeg_size);
             }
+        } else {
+            LOG_SVC_WARN("direct publish: MQTT not connected (running=%d), capture dropped",
+                         mqtt_service_is_running());
         }
     } else if (g_up.cfg.upload_protocol == UPLOAD_PROTO_WEBHOOK) {
         UPLOAD_LOG("direct publish: network not ready, waiting up to %lu ms...\r\n",
@@ -3443,9 +3551,10 @@ aicam_result_t upload_coordinator_enqueue_capture(
     /* Build record id: cap_<timestamp>_<seq>, both zero-padded for correct
      * lexicographic ordering (cleanup deletes oldest by filename sort).
      * Avoid PRIu64 - on this toolchain it prints "lu" literally; %lu with
-     * (unsigned long) is safe for timestamps < 2038. */
+     * (unsigned long) is safe for timestamps < 2038. ts==0 (clock never
+     * synced) must use the cross-wake-unique sequence - see next_seq0(). */
     uint64_t ts = meta_in->timestamp ? meta_in->timestamp : now_unix();
-    uint32_t seq = next_seq();
+    uint32_t seq = (ts != 0) ? next_seq() : next_seq0();
     char id[64];
     snprintf(id, sizeof(id), "cap_%08lu_%05u", (unsigned long)ts, (unsigned)seq);
 
@@ -3614,7 +3723,9 @@ aicam_result_t upload_coordinator_enqueue_capture(
         /* Sync attempt. Only on success do we kick a sweep of pending/ -
          * a successful upload means the channel is up, so earlier-failed
          * records are worth retrying now. On failure the channel is down
-         * and a sweep would just waste IO; leave pending/ untouched. */
+         * and a sweep would just waste IO; leave pending/ untouched.
+         * Prefer the in-RAM owned AI snapshot when the caller still holds
+         * one - no extra _a.json read on the hot path. */
         {
             aicam_result_t r = upload_one_record(fs, id, ai_result);
             UPLOAD_LOG("INSTANT upload_one_record=%d\r\n", r);
@@ -3725,6 +3836,8 @@ static aicam_result_t list_visitor(FS_Type_t fs, const char *id, void *user)
     cJSON *t;
     t = cJSON_GetObjectItem(meta, "timestamp");  if (t) r->timestamp = (uint64_t)t->valuedouble;
     t = cJSON_GetObjectItem(meta, "size");       if (t) r->size = (uint32_t)t->valueint;
+    t = cJSON_GetObjectItem(meta, "width");      if (t) r->width = (uint32_t)t->valueint;
+    t = cJSON_GetObjectItem(meta, "height");     if (t) r->height = (uint32_t)t->valueint;
     t = cJSON_GetObjectItem(meta, "retry_count"); if (t) r->retry_count = (uint8_t)t->valueint;
     t = cJSON_GetObjectItem(meta, "trigger");
     if (t && cJSON_IsString(t)) snprintf(r->trigger, sizeof(r->trigger), "%s", t->valuestring);

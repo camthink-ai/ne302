@@ -292,6 +292,30 @@ aicam_result_t communication_get_interface_status(const char *if_name,
 aicam_bool_t communication_is_interface_connected(const char *if_name);
 
 /**
+ * @brief Whether auto-reconnect is armed for a netif (link_lost / boot_retry).
+ */
+aicam_bool_t communication_if_is_auto_reconnecting(const char *if_name);
+
+/**
+ * @brief Whether auto-reconnect is armed for a communication type
+ *        (cellular covers both "4g" and "ue").
+ */
+aicam_bool_t communication_type_is_auto_reconnecting(communication_type_t type);
+
+/**
+ * @brief True if any uplink type is mid auto-reconnect / boot retry.
+ *        Type switch must not run until the user cancels (or it recovers).
+ */
+aicam_bool_t communication_any_auto_reconnecting(void);
+
+/**
+ * @brief User/UI cancel: clear link_lost/boot_retry and (for WiFi) hold off
+ *        auto-join briefly so an in-flight try_connect yields. Hold expires
+ *        with connection_timeout_ms; a later real LINK_DOWN re-arms retry.
+ */
+aicam_result_t communication_cancel_auto_reconnect(communication_type_t type);
+
+/**
  * @brief Get network interface configuration
  * @param if_name Interface name
  * @param config Buffer to store interface configuration
@@ -308,6 +332,26 @@ aicam_result_t communication_get_interface_config(const char *if_name,
  */
 aicam_result_t communication_configure_interface(const char *if_name, 
                                                  netif_config_t *config);
+
+/**
+ * @brief Store Wi-Fi client credentials without connecting (known-networks
+ *        database + NVS). bssid may be NULL/empty for "any BSSID"
+ * @param ssid Network SSID
+ * @param password Password ("" = open network)
+ * @param bssid Optional AP to lock onto ("XX:XX:XX:XX:XX:XX")
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t communication_store_wifi_credentials(const char *ssid, const char *password,
+                                                    const char *bssid);
+
+/**
+ * @brief Join the network stored with communication_store_wifi_credentials().
+ *        Blocking: association + DHCP
+ * @param ssid Network SSID
+ * @param bssid Same BSSID string used when storing (NULL/empty = any)
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t communication_apply_wifi_credentials(const char *ssid, const char *bssid);
 
 /**
  * @brief Start network interface
@@ -583,6 +627,13 @@ aicam_result_t communication_cellular_get_settings(cellular_connection_settings_
  * @return aicam_result_t Operation result
  */
 aicam_result_t communication_cellular_set_settings(const cellular_connection_settings_t *settings);
+
+/**
+ * @brief Replace the cellular settings in RAM and NVS without touching the modem
+ * @param settings Settings structure
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t communication_cellular_store_settings(const cellular_connection_settings_t *settings);
 
 /**
  * @brief Save cellular settings to NVS

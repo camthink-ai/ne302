@@ -19,44 +19,28 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "cmsis_os2.h"
-#include "adc.h"
-#include "csi.h"
-#include "dma2d.h"
 #include "gpdma.h"
 #include "hpdma.h"
-#include "i2c.h"
-#include "icache.h"
-#include "iwdg.h"
-#include "ramcfg.h"
-#include "rtc.h"
-#include "jpeg.h"
-#include "sai.h"
-#include "sdmmc.h"
-#include "spi.h"
-#include "tim.h"
 #include "usart.h"
-#include "venc.h"
 #include "gpio.h"
 #include "npu_cache.h"
-#include "stm32n6570_discovery_xspi.h"
-#include "usart.h"
 #include "debug.h"
 #include "framework.h"
 #include "driver_core.h"
+#if ENABLE_TEST_MODULES
 #include "driver_test.h"
+#endif
 #include "../FSBL/Core/Inc/xspim.h"
 #include "rng.h"
-#include "mm_hal_common.h"
 #include "core_init.h"
 #include "service_init.h"
 #include "drtc.h"
 #include "wdg.h"
-#include "wifi.h" 
+#include "wifi.h"
 #include "crc.h"
 #ifdef TX_INCLUDE_USER_DEFINE_FILE
 #include "tx_user.h"
 #endif
-#define IS_IRQ_MODE()     (__get_IPSR() != 0U)
 
 extern int __uncached_bss_start__;
 extern int __uncached_bss_end__;
@@ -368,7 +352,6 @@ void StartMainTask(void *argument)
      * config manager is up: usb_config.device_enable=OFF skips USB init
      * entirely (power saving). Runs as a low-priority background task. */
     usb_cherry_device_boot_start();
-    // step_duration_ms = step_end_time_ms - step_start_time_ms;
     printf("BOOT: %lu ms\r\n", (unsigned long)rtc_get_uptime_ms());
 
 #if POWER_MODULE_TEST
@@ -438,7 +421,8 @@ void StartMainTask(void *argument)
         }
     }
 
-    if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) __HAL_RCC_CLEAR_RESET_FLAGS();
+    wdg_dump_last_reset_info();
+    __HAL_RCC_CLEAR_RESET_FLAGS();
     
     printf("MAIN: %lu ms\r\n", (unsigned long)rtc_get_uptime_ms());
 
@@ -585,7 +569,9 @@ static void SystemIsolation_Config(void)
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_DCMIPP , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_ADC12, RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_VENC   , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_SAI1   , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
+#endif
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_SAES    , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_RNG    , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_PKA    , RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
@@ -639,6 +625,10 @@ static void SystemIsolation_Config(void)
     HAL_GPIO_ConfigPinAttributes(GPIOG,GPIO_PIN_12,GPIO_PIN_SEC|GPIO_PIN_NPRIV);
     HAL_GPIO_ConfigPinAttributes(GPIOG,GPIO_PIN_15,GPIO_PIN_SEC|GPIO_PIN_NPRIV);
     HAL_GPIO_ConfigPinAttributes(GPIOH,GPIO_PIN_2,GPIO_PIN_SEC|GPIO_PIN_NPRIV);
+    /* NE302 IR-CUT control (PF12) & independent power enable (PA6, HIGH = ON):
+     * security attributes only — GPIO modes are managed by pwr/camera on IR boards. */
+    HAL_GPIO_ConfigPinAttributes(IR_CUT_A_GPIO_Port, IR_CUT_A_Pin, GPIO_PIN_SEC|GPIO_PIN_NPRIV);
+    HAL_GPIO_ConfigPinAttributes(PWR_IRCUT_ON_GPIO_Port, PWR_IRCUT_ON_Pin, GPIO_PIN_SEC|GPIO_PIN_NPRIV);
 
 /* USER CODE BEGIN RIF_Init 1 */
 

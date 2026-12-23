@@ -1,24 +1,21 @@
 #include "cli_cmd.h"
 #include "debug.h"
-#include "generic_file.h"
 #include "lfs.h"
 #include "storage.h"
 #include "sd_file.h"
 #include "json_config_mgr.h"
 #include "aicam_types.h"
-#include "aicam_error.h"
-#include "drtc.h"
+#include "board_hw.h"
 #include "misc.h"
-#include "ai_service.h"
 #include "communication_service.h"
-#include "ai_draw_service.h"
 #include "usb_cherry.h"
+#if ENABLE_DEBUG_CLI && ENABLE_TEST_MODULES
 #include "usbh_uvc_test.h"
+#endif
 #include "upgrade_manager.h"
 #include "mqtt_service.h"
 #include "service_init.h"
 #include "ota_header.h"
-#include "storage.h"
 #include "video_pipeline.h"
 #include "websocket_stream_server.h"
 #include "mongoose.h"
@@ -86,6 +83,7 @@ static int ls_cmd(int argc, char* argv[])
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int cp_cmd(int argc, char* argv[]) {
     if (argc < 3) {
         LOG_SIMPLE("Usage: cp <src> <dst>\r\n");
@@ -142,6 +140,7 @@ static int mv_cmd(int argc, char* argv[]) {
     }
     return 0;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static int rm_cmd(int argc, char* argv[]) {
     if (argc < 2) {
@@ -159,6 +158,7 @@ static int rm_cmd(int argc, char* argv[]) {
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int touch_cmd(int argc, char* argv[]) {
     if (argc < 2) {
         LOG_SIMPLE("Usage: touch <file>\r\n");
@@ -208,61 +208,6 @@ static int write_cmd(int argc, char* argv[])
         LOG_SIMPLE("write: write error\r\n");
         file_fclose(fd);
         return -1;
-    }
-    file_fclose(fd);
-    return 0;
-}
-
-static int seektest_cmd(int argc, char* argv[])
-{
-    if (argc < 3) {
-        LOG_SIMPLE("Usage: seektest <filename> <offset> [write_str]\r\n");
-        return -1;
-    }
-    char local_filename[MAX_FILENAME_LEN];
-    strncpy(local_filename, argv[1], MAX_FILENAME_LEN - 1);
-    local_filename[MAX_FILENAME_LEN - 1] = '\0';
-
-    int offset = atoi(argv[2]);
-    if (offset < 0) {
-        LOG_SIMPLE("seektest: offset must be >= 0\r\n");
-        return -1;
-    }
-
-    // If write parameter exists, open mode should allow writing
-    void *fd = file_fopen(local_filename, (argc > 3) ? "r+" : "r");
-    if (!fd) {
-        LOG_SIMPLE("seektest: cannot open %s\r\n", local_filename);
-        return -1;
-    }
-
-    if (file_fseek(fd, offset, SEEK_SET) < 0) {
-        LOG_SIMPLE("seektest: seek failed\r\n");
-        file_fclose(fd);
-        return -1;
-    }
-
-    if (argc > 3) {
-        // Write operation
-        const char *str = argv[3];
-        int wn = file_fwrite(fd, str, strlen(str));
-        if (wn > 0) {
-            LOG_SIMPLE("seektest: wrote '%s' at offset %d, bytes=%d\r\n", str, offset, wn);
-        } else {
-            LOG_SIMPLE("seektest: write failed at offset %d\r\n", offset);
-        }
-        // Reposition to offset to read content after write
-        file_fseek(fd, offset, SEEK_SET);
-    }
-
-    // Read operation
-    char buf[128] = {0};
-    int n = file_fread(fd, buf, sizeof(buf)-1);
-    if (n > 0) {
-        buf[n] = '\0'; // Ensure string termination
-        LOG_SIMPLE("seektest: content from offset %d:\r\n%s\r\n", offset, buf);
-    } else {
-        LOG_SIMPLE("seektest: nothing read from offset %d\r\n", offset);
     }
     file_fclose(fd);
     return 0;
@@ -319,6 +264,7 @@ static int mem_cmd(int argc, char* argv[])
     }
     return 0;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static int fget_cmd(int argc, char* argv[])
 {
@@ -373,31 +319,6 @@ static int fset_cmd(int argc, char* argv[])
     return -1;
 }
 
-static int standby_cmd(int argc, char* argv[])
-{
-#if ENABLE_U0_MODULE
-    uint32_t wakeup_flags = PWR_WAKEUP_FLAG_RTC_TIMING | PWR_WAKEUP_FLAG_CONFIG_KEY;
-    uint32_t sleep_second = 0;
-    if (argc > 1) sleep_second = (uint32_t)(atoi(argv[1]));
-    u0_module_enter_sleep_mode(wakeup_flags, 0, sleep_second);
-#else
-    if (argc > 1)
-    {
-        char* endptr;
-        uint64_t wake_time = strtoull(argv[1], &endptr, 10);
-        if (*endptr != '\0')
-        {
-            LOG_SIMPLE("Invalid standby time: %s\n", argv[1]);
-            return -1;
-        }
-        usr_set_rtc_alarm(wake_time);
-    }
-    pwr_enter_standby_mode();
-#endif
-
-    return 0;
-}
-
 /* ==================== Configuration Management Commands ==================== */
 
 /**
@@ -434,17 +355,9 @@ static int config_show_cmd(int argc, char* argv[])
     return 0;
 }
 
-/**
- * @brief Set configuration value
- */
-static int config_set_cmd(int argc, char* argv[])
-{
-    //TODO: to implement
-    return 0;
-}
-
 /* ==================== Utility Commands ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief CherryUSB bring-up: usb host <init|deinit|status> | usb device <init|deinit|status>
  */
@@ -468,6 +381,7 @@ static int usb_cmd(int argc, char* argv[])
             LOG_SIMPLE("usb host: %s\r\n", usb_cherry_host_is_inited() ? "running" : "stopped");
             return 0;
         }
+#if ENABLE_TEST_MODULES
         if (strcmp(argv[2], "uvc") == 0) {
             const char *op = (argc >= 4) ? argv[3] : "";
             if (strcmp(op, "info") == 0) {
@@ -531,6 +445,7 @@ static int usb_cmd(int argc, char* argv[])
             LOG_SIMPLE("Usage: usb host uvc <info|open w h [alt]|close|start|stop|stat|capture [ms]|dump [off [len]]|raw|trace [n]|record s [file]>\r\n");
             return -1;
         }
+#endif /* ENABLE_TEST_MODULES */
         goto usage;
     }
     if (strcmp(argv[1], "device") == 0) {
@@ -557,10 +472,11 @@ static int usb_cmd(int argc, char* argv[])
             return ret;
         }
         if (strcmp(argv[2], "status") == 0) {
-            char diag[128];
+            char diag[256];
             usb_cherry_device_diag(diag, sizeof(diag));
             LOG_SIMPLE("usb device: %s | %s\r\n",
                        usb_cherry_device_is_inited() ? "running" : "stopped", diag);
+            usb_cherry_device_stuck_dump();
             return 0;
         }
         goto usage;
@@ -568,9 +484,10 @@ static int usb_cmd(int argc, char* argv[])
 usage:
     LOG_SIMPLE("Usage: usb host <init|deinit|status|uvc ...>\r\n");
     LOG_SIMPLE("       usb host uvc <info|open w h [alt]|close|start|stop|stat|capture [ms]|dump [off [len]]>\r\n");
-    LOG_SIMPLE("       usb device <init|deinit|status>\r\n");
+    LOG_SIMPLE("       usb device <init|deinit|rndis [on|off]|status>\r\n");
     return -1;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /**
  * @brief Show system version
@@ -582,23 +499,13 @@ static int version_cmd(int argc, char* argv[])
     LOG_SIMPLE("Build Date: %s %s\r\n", FW_BUILD_DATE, FW_BUILD_TIME);
     LOG_SIMPLE("Git Hash: %s\r\n", FW_GIT_COMMIT);
     LOG_SIMPLE("Git Branch: %s\r\n", FW_GIT_BRANCH);
+    LOG_SIMPLE("Hardware Revision: %s\r\n", board_hw_version_str());
+    LOG_SIMPLE("Board Variant: %s\r\n", board_is_ir() ? "IR" : "standard");
     LOG_SIMPLE("Core System: JSON Config + Event Bus\r\n");
     return 0;
 }
 
-/**
- * @brief Echo command for testing
- */
-static int echo_cmd(int argc, char* argv[])
-{
-    LOG_SIMPLE("Echo: ");
-    for (int i = 1; i < argc; i++) {
-        LOG_SIMPLE("%s ", argv[i]);
-    }
-    LOG_SIMPLE("\r\n");
-    return 0;
-}
-
+#if ENABLE_DEBUG_CLI
 static int battery_cmd(int argc, char* argv[]) 
 {
     uint8_t rate = 0;
@@ -642,7 +549,86 @@ static int light_cmd(int argc, char* argv[])
     }else{
         LOG_SIMPLE("get light rate failed \r\n");
     }
-    
+
+    return 0;
+}
+
+/**
+ * @brief IR-CUT direct control for bench verification (IR board only)
+ * @details Forces the filter position through the camera component
+ *          (CAM_CMD_IRCUT_SET) — the same channel the day/night service uses
+ *          (dn_ircut_set), but bypassing the day/night state machine. On
+ *          NE302 the IR-CUT driver uses PF12 with independent power on PA6
+ *          (owned by the camera component via PWR_IRCUT_NAME), so the
+ *          camera device must be registered (it is from driver init; after a
+ *          camera deinit PA6 is powered off and writes are ineffective). While the
+ *          day/night task runs in AUTO it re-applies its own decision every
+ *          poll, so a forced state may be overridden; set the mode to
+ *          day/night (manual) for a stable test.
+ * Usage:
+ *   ircut                  - show current filter state
+ *   ircut day              - force DAY   (color)
+ *   ircut night            - force NIGHT (IR)
+ *   ircut toggle           - flip to the opposite state
+ */
+static int ircut_cmd(int argc, char* argv[])
+{
+    device_t *cam;
+    uint8_t state = 0xFF;
+    int ret;
+
+    if (board_is_ir() != AICAM_TRUE) {
+        LOG_SIMPLE("IR-CUT not available on this board (standard variant)\r\n");
+        return -1;
+    }
+
+    cam = device_find_pattern(CAMERA_DEVICE_NAME, DEV_TYPE_VIDEO);
+    if (cam == NULL) {
+        LOG_SIMPLE("camera device not found\r\n");
+        return -1;
+    }
+
+    if (argc >= 2 && (strcmp(argv[1], "day") == 0 || strcmp(argv[1], "night") == 0 ||
+                      strcmp(argv[1], "toggle") == 0)) {
+        uint8_t v;
+        if (strcmp(argv[1], "day") == 0) {
+            v = 0U;
+        } else if (strcmp(argv[1], "night") == 0) {
+            v = 1U;
+        } else {
+            /* toggle: read the current state first */
+            ret = device_ioctl(cam, CAM_CMD_IRCUT_GET, &state, 0);
+            if (ret != AICAM_OK || state == 0xFFU) {
+                LOG_SIMPLE("read IR_CUT state failed: %d\r\n", ret);
+                return -1;
+            }
+            v = (state != 0U) ? 0U : 1U;
+        }
+        ret = device_ioctl(cam, CAM_CMD_IRCUT_SET, &v, 0);
+        if (ret != AICAM_OK) {
+            LOG_SIMPLE("set IR_CUT failed: %d\r\n", ret);
+            return -1;
+        }
+        LOG_SIMPLE("IR_CUT forced to %s\r\n", v ? "NIGHT (IR)" : "DAY (color)");
+        return 0;
+    }
+
+    if (argc >= 2) {
+        LOG_SIMPLE("Usage: ircut [day|night|toggle]\r\n");
+        return -1;
+    }
+
+    /* no args: report the current state */
+    ret = device_ioctl(cam, CAM_CMD_IRCUT_GET, &state, 0);
+    if (ret != AICAM_OK) {
+        LOG_SIMPLE("read IR_CUT state failed: %d\r\n", ret);
+        return -1;
+    }
+    if (state == 0xFFU) {
+        LOG_SIMPLE("IR_CUT not initialized\r\n");
+        return -1;
+    }
+    LOG_SIMPLE("IR_CUT: %s\r\n", state ? "NIGHT (IR)" : "DAY (color)");
     return 0;
 }
 
@@ -728,31 +714,12 @@ static int flash_cmd(int argc, char* argv[])
     return 0;
 }
 
-static void button_short_press(void)
-{
-    LOG_SIMPLE("button short press ....\r\n");
-}
-
-static int button_cmd(int argc, char* argv[]) 
-{
-    if (argc > 2) {
-        return -1;
-    }
-
-    device_t *misc = device_find_pattern(KEY_DEVICE_NAME, DEV_TYPE_MISC);
-    if(misc == NULL){
-        return -1;
-    }
-
-    device_ioctl(misc, MISC_CMD_BUTTON_SET_SP_CB, (uint8_t *)button_short_press, 0);
-    return 0;
-}
-
 static int sdformat_cmd(int argc, char* argv[]) 
 {
     sd_format();
     return 0;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static int sdinfo_cmd(int argc, char* argv[])
 {
@@ -763,6 +730,7 @@ static int sdinfo_cmd(int argc, char* argv[])
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int sdspeed_cmd(int argc, char* argv[])
 {
     sd_speed_info_t s;
@@ -1081,6 +1049,7 @@ static int switch_slot_cmd(int argc, char* argv[])
         return -1;
     }
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static const char* slot_status_str[] = {
     "IDLE",
@@ -1131,73 +1100,13 @@ static int show_slot_status_cmd(int argc, char* argv[])
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int clean_slot_cmd(int argc, char* argv[])
 {
     clean_system_state();
     return 0;
 }
-
-__attribute__((unused)) static void ota_header_print(const ota_header_t *header)
-{
-    if (!header) {
-        return;
-    }
-    
-    printf("=== OTA Header Information ===\r\n");
-    printf("Magic: 0x%08lX\r\n", header->magic);
-    printf("Header Version: 0x%04X\r\n", header->header_version);
-    printf("Header Size: %d bytes\r\n", header->header_size);
-    printf("Header CRC32: 0x%08lX\r\n", header->header_crc32);
-    
-    const char* fw_type_names[] = {
-        "Unknown", "FSBL", "APP", "WEB", "AI_MODEL", "CONFIG", "PATCH", "FULL"
-    };
-    printf("Firmware Type: %s (%d)\r\n", 
-           (header->fw_type < sizeof(fw_type_names)/sizeof(fw_type_names[0])) ? 
-           fw_type_names[header->fw_type] : "Unknown", header->fw_type);
-    
-    printf("Encryption Type: %d\r\n", header->encrypt_type);
-    printf("Compression Type: %d\r\n", header->compress_type);
-    RTC_TIME_S tm_utc;
-    timeStamp_to_time(header->timestamp, &tm_utc);
-    printf("Timestamp: %04d-%02d-%02d %02d:%02d:%02d\r\n", tm_utc.year + 1970, tm_utc.month, tm_utc.date, tm_utc.hour, tm_utc.minute, tm_utc.second);
-    printf("Sequence: %lu\r\n", header->sequence);
-    printf("Total Package Size: %lu bytes\r\n", header->total_package_size);
-    
-    printf("\n=== Firmware Information ===\r\n");
-    printf("Firmware Name: %s\r\n", header->fw_name);
-    printf("Firmware Description: %s\r\n", header->fw_desc);
-    
-    // Extract full version (including suffix) using unified interface
-    char version_str[64] = {0};
-    if (ota_header_get_full_version(header, version_str, sizeof(version_str)) == 0) {
-        printf("Firmware Version: %s\r\n", version_str);
-    } else {
-        // Fallback to numeric version only
-        printf("Firmware Version: %d.%d.%d.%d\r\n", 
-               header->fw_ver[0], header->fw_ver[1],
-               header->fw_ver[2], header->fw_ver[3] + (header->fw_ver[4] << 8));
-    }
-    printf("Minimum Compatible Version: %d.%d.%d.%d\r\n", 
-           header->min_ver[0], header->min_ver[1],
-           header->min_ver[2], header->min_ver[3] + (header->min_ver[4] << 8));
-    printf("Firmware Size: %lu bytes\r\n", header->fw_size);
-    printf("Compressed Size: %lu bytes\r\n", header->fw_size_compressed);
-    printf("Firmware CRC32: 0x%08lX\n", header->fw_crc32);
-    
-    printf("\n=== Target Information ===\r\n");
-    printf("Part Table CRC: 0x%08lX\r\n", header->part_table_crc);
-    printf("Target Size: %lu bytes\r\n", header->target_size);
-    printf("Target Offset: 0x%08lX\r\n", header->target_offset);
-    printf("Target Partition: %s\r\n", header->target_partition);
-    printf("Hardware Version: 0x%08lX\r\n", header->hw_version);
-    printf("Device Model: 0x%04lX%s\r\n", (unsigned long)header->device_model,
-           header->device_model == 0 ? " (unstamped)" :
-           (header->device_model == OTA_DEVICE_MODEL ? " (match)" : " (MISMATCH)"));
-    printf("Chip ID: 0x%08lX\r\n", header->chip_id);
-    
-    printf("========================\r\n");
-}
+#endif /* ENABLE_DEBUG_CLI */
 
 // Helper to get version string from flash or system state
 static void get_fw_version_str(FirmwareType fw_type, char *buf, size_t size)
@@ -1272,6 +1181,7 @@ static int fw_version_cmd(int argc, char* argv[])
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int mg_log_level_cmd(int argc, char* argv[])
 {
     if (argc == 1) {
@@ -1332,48 +1242,45 @@ static int mg_log_level_cmd(int argc, char* argv[])
     LOG_SIMPLE("  If no level is specified, shows current log level\r\n");
     return -1;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 debug_cmd_reg_t file_cmd_table[] = {
     {"cat",   "Display file contents",    cat_cmd},
     {"ls",    "List directory contents",  ls_cmd},
+    {"rm",    "Remove file",              rm_cmd},
+    {"sdinfo", "Show SD card info",      sdinfo_cmd},
+    {"fget", "NVS get. fget [key]", fget_cmd},
+    {"fset", "NVS set/delete. fset <key> [value]", fset_cmd},
+    {"config_show", "Show current configuration", config_show_cmd},
+    {"version", "Show system version", version_cmd},
+    {"show_slot", "show slot", show_slot_status_cmd },
+    {"fw_version", "Show all firmware versions (FSBL/APP/WEB/WAKECORE/MODEL)", fw_version_cmd },
+#if ENABLE_DEBUG_CLI
     {"cp",    "Copy file",                cp_cmd},
     {"mv",    "Move/rename file",         mv_cmd},
-    {"rm",    "Remove file",              rm_cmd},
     {"touch", "Create empty file",        touch_cmd},
     {"write", "write file",               write_cmd},
     {"format", "File system formatting",  format_cmd},
     {"sdformat", "SD card formatting",    sdformat_cmd},
-    {"sdinfo", "Show SD card info",      sdinfo_cmd},
     {"sdspeed", "Show SD bus speed/mode", sdspeed_cmd},
     {"sdswitch", "Switch SD speed mode. sdswitch <high|default|auto|overclock>", sdswitch_cmd},
     {"sdrwtest", "SD rw speed test. sdrwtest [total_kb] [chunk_kb]", sdrwtest_cmd},
-    {"seektest", "Test file seek", seektest_cmd},
     {"sdfile", "Switch to sd filesystem", sdfile_cmd},
     {"flashfile", "Switch to flash filesystem", flashfile_cmd},
     {"mem", "Memory read/write. r addr len | w addr value", mem_cmd},
-    {"fget", "NVS get. fget [key]", fget_cmd},
-    {"fset", "NVS set/delete. fset <key> [value]", fset_cmd},
-    {"standby", "standby mode", standby_cmd},
-    {"config_show", "Show current configuration", config_show_cmd},
-    {"config_set", "Set configuration value. config_set <key> <value>", config_set_cmd},
-    {"version", "Show system version", version_cmd},
-    {"echo", "Echo command for testing", echo_cmd},
-    // {"mkdir", "Create directory",         mkdir_cmd},
-    // {"rmdir", "Remove directory",         rmdir_cmd},
+    {"ircut", "IR-CUT test control (IR board). ircut [day|night|toggle]", ircut_cmd},
     {"led",      "System led control",      led_cmd},
     {"flash",    "Flash control",           flash_cmd},
     {"battery",  "Battery rate",      battery_cmd},
     {"light",    "Light rate",           light_cmd},
-    {"button",   "Button short press cb test",        button_cmd},
     {"camera", "camera <bri|con|mir|aec> [val]", camera_cmd},
     {"upgrade_from_file", "upgrade firmware from file", upgrade_from_file_cmd },
     {"dump_firmware", "dump firmware to filesystem", dump_firmware_cmd },
     {"switch_slot", "switch slot", switch_slot_cmd },
-    {"show_slot", "show slot", show_slot_status_cmd },
     {"clean_slot", "clean slot", clean_slot_cmd },
-    {"fw_version", "Show all firmware versions (FSBL/APP/WEB/WAKECORE/MODEL)", fw_version_cmd },
-    {"usb", "USB host/device control. usb host|device <init|deinit|status>", usb_cmd },
+    {"usb", "USB host/device control. usb host|device <init|deinit|rndis|status>", usb_cmd },
     {"mg_log_level", "Set/show mongoose log level. mg_log_level [0-4|none|error|info|debug|verbose]", mg_log_level_cmd },
+#endif /* ENABLE_DEBUG_CLI */
 };
 
 
@@ -1384,19 +1291,14 @@ void register_cmds(void)
         debug_register_commands(&file_cmd_table[i], 1);
     }
 
-
-    //web_example_register_commands();
-    //ai_service_register_commands();
+    factory_test_register_commands();
+#if ENABLE_DEBUG_CLI
     comm_cmd_register();
     mqtt_cmd_register();
     service_debug_register_commands();
     video_pipeline_register_commands();
     websocket_stream_server_register_commands();
-    factory_test_register_commands();
     rtmp_cmd_register();
     system_service_pir_debug_register_commands();
-
-    
-    // LOG_SIMPLE("[CLI] All commands registered (%d util commands + driver commands)\r\n", 
-    //            (int)(sizeof(file_cmd_table) / sizeof(file_cmd_table[0])));
+#endif /* ENABLE_DEBUG_CLI */
 }

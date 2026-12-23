@@ -12,6 +12,10 @@ interface SetWifiConfigReq {
     ssid: string;
     password: string;
     ap_sleep_time: number;
+    /* Hotspot static addressing (dotted quad). Both must be sent together;
+     * the server rejects invalid plans. */
+    ip_address?: string;
+    netmask?: string;
 }
 interface DeleteWifiReq {
     ssid: string;
@@ -70,10 +74,15 @@ interface ValidatePoeConfigReq {
 
 const systemSettings = {
     restartDevice: ({ delaySeconds }: { delaySeconds: number }) => request.post('/api/v1/system/restart', { delay_seconds: delaySeconds }),
-    getNetworkStatusReq: () => request.get('/api/v1/system/network/status'),
+    /** Low-power only: arm immediate sleep (skips the 90 s web-idle wait). */
+    enterSleep: () => request.post('/api/v1/system/sleep'),
+    getNetworkStatusReq: (config?: { skipErrorToast?: boolean; signal?: AbortSignal }) => request.get('/api/v1/system/network/status', config),
+    cancelAutoReconnectReq: (data: { type: 'wifi' | 'halow' | 'cellular' | 'poe' }) => request.post('/api/v1/system/network/reconnect/cancel', data),
     // common
     getNetworkTypesReq: () => request.get('/api/v1/system/network/comm/types'),
     switchNetworkTypeReq: (data: SwitchNetworkTypeReq) => request.post('/api/v1/system/network/comm/switch', data),
+    /** preferred_type "none" = auto; otherwise pin that type as manual. */
+    setPreferredCommTypeReq: (data: { preferred_type: string; auto_priority?: boolean }) => request.post('/api/v1/system/network/comm/prefer', data),
 
     // wifi
     getNetworkSTAReq: (config?: { skipErrorToast?: boolean; signal?: AbortSignal }) => request.get('/api/v1/system/network/wifi/sta', config),
@@ -141,11 +150,17 @@ const systemSettings = {
         gateway?: string;
     }) => request.post('/api/v1/system/network/halow/ip', data),
 
-    // usb (system settings: master switch for the USB device — CDC console + RNDIS NIC)
-    getUsbStatusReq: () => request.get('/api/v1/device/usb'),
-    /** config carries optional axios options; the RNDIS-host disable call
-     *  passes skipErrorToast — the network error is the expected outcome. */
-    setUsbConfigReq: (data: { enabled: boolean }, config?: { skipErrorToast?: boolean }) => request.post('/api/v1/device/usb/config', data, config),
+    // usb (system settings: master switch + RNDIS addressing for the USB device)
+    getUsbStatusReq: (config?: { skipErrorToast?: boolean; signal?: AbortSignal }) => request.get('/api/v1/device/usb', config),
+    /** config carries optional axios options; USB-link requests pass
+     *  skipErrorToast — a network error there is often the expected outcome
+     *  (the NIC bounces while the request is in flight). */
+    setUsbConfigReq: (data: {
+        enabled: boolean;
+        follow_ap?: boolean;
+        ip_address?: boolean | string;
+        netmask?: string;
+    }, config?: { skipErrorToast?: boolean }) => request.post('/api/v1/device/usb/config', data, config),
 }
 
 export default systemSettings;

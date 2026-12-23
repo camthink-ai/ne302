@@ -202,6 +202,31 @@ void usbd_execute_test_mode(uint8_t busid, uint8_t test_mode);
 /* called by user */
 void USBD_IRQHandler(uint8_t busid);
 
+/**
+ * @brief Drain deferred OUT re-arms after CLEAR_FEATURE(ENDPOINT_HALT)
+ * @details Call from thread context while the device is configured. Safe no-op
+ *          when nothing is pending. NE302: pairs with usb_dc_dwc2 clear_stall
+ *          which must not start_read from the EP0 path.
+ */
+void usbd_dwc2_service_out_rearms(uint8_t busid);
+
+/** Nonzero when this endpoint has a transfer programmed (xfer_len != 0). */
+int usbd_dwc2_ep_xfer_pending(uint8_t busid, uint8_t ep);
+
+/**
+ * @brief Abort an in-flight non-control transfer (thread context).
+ * @details Keeps MPSIZ/USBAEP. Clears software xfer_len so a later
+ *          start_write/start_read can re-arm. Used by the RNDIS TX worker
+ *          when a bulk IN times out so the next frame is not left BUSY forever.
+ */
+int usbd_dwc2_ep_abort_xfer(uint8_t busid, uint8_t ep);
+
+/**
+ * @brief Dump DWC2 device EP0 / interrupt registers (thread context).
+ * @details For sticky cfg:0 root-cause capture — USBRST vs ENUMDNE vs SETUP.
+ */
+void usbd_dwc2_diag_dump(uint8_t busid);
+
 #ifdef __cplusplus
 }
 #endif

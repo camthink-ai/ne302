@@ -169,17 +169,32 @@ int32_t rsi_ble_driver_init(uint8_t *buffer, uint32_t length)
 
 //======================================================
 /**
+ * @fn          int32_t rsi_ble_driver_deinit(void)
+ * @brief       De-initialize BLE driver components allocated by
+ *              \ref rsi_ble_driver_init(). This is a non-blocking API.
  *
- * @brief       De-Initialize driver components. Clear all the memory given for driver operations in \ref rsi_ble_driver_init() API.
- * In OS case,  User need to take care of OS variables initialized in \ref rsi_ble_driver_init(). This is a non-blocking API.
- * This API must be called by the thread/task/Master thread that it is not dependent on.
- * OS variables allocated/initialized in \ref rsi_ble_driver_init() API.
- * @pre 		Need to call after the driver initialization
- * @param[in]   Void
+ * @details     Clears driver OS objects and device state created during
+ *              \ref rsi_ble_driver_init(). Does not stop ADV/SCAN or disconnect
+ *              links; the application must quiesce BLE before NWP/Wi-Fi deinit.
+ *
+ * @pre         Need to call after successful driver initialization
+ *              (\ref rsi_ble_driver_init()). Call from a context that is not
+ *              dependent on BLE driver services after teardown.
+ *
+ * @param[in]   void
+ *
  * @return      0              - Success \n
- *              Non-Zero Value - Failure
+ *              -3             - Command given in wrong state \n
+ *              Non-Zero Value - Failure (for example, buffer address is NULL)
+ *
+ * @note        If this API is invoked as part of the sl_wifi_deinit() sequence,
+ *              ensure that any active BLE advertising and scanning roles are
+ *              stopped before calling this API. After the API call, wait for
+ *              the BLE disconnect event(s) to be received before invoking
+ *              sl_wifi_deinit(). Additionally, the application should not
+ *              restart advertising or scanning from the BLE disconnect event
+ *              handler during this deinitialization flow.
  */
-
 int32_t rsi_ble_driver_deinit(void)
 {
   SL_PRINTF(SL_DRIVER_DEINIT_ENTRY, COMMON, LOG_INFO);
@@ -193,30 +208,58 @@ int32_t rsi_ble_driver_deinit(void)
     return RSI_FAILURE;
   }
 
+  // Reject any new BLE commands immediately before tearing down OS objects.
+  ble_runtime_state = BLE_STATE_DISABLED;
+
 #if defined(SL_SI91X_PRINT_DBG_LOG)
   if (rsi_driver_cb->debug_prints_mutex) {
     osMutexDelete(rsi_driver_cb->debug_prints_mutex);
+    rsi_driver_cb->debug_prints_mutex = NULL;
   }
 #endif
 
-  // Delete BT semaphore
+  // Delete per-connection BLE buffer mutexes that may still be active if links
+  // were not cleanly disconnected prior to NWP teardown.
+  if (rsi_driver_cb->ble_cb) {
+    size_t max_peers = sizeof(rsi_driver_cb->ble_cb->remote_ble_info)
+                       / sizeof(rsi_driver_cb->ble_cb->remote_ble_info[0]);
+    for (size_t inx = 0; inx < max_peers; inx++) {
+      if (rsi_driver_cb->ble_cb->remote_ble_info[inx].ble_buff_mutex) {
+        osMutexDelete(rsi_driver_cb->ble_cb->remote_ble_info[inx].ble_buff_mutex);
+        rsi_driver_cb->ble_cb->remote_ble_info[inx].ble_buff_mutex = NULL;
+      }
+      rsi_driver_cb->ble_cb->remote_ble_info[inx].used = 0;
+    }
+  }
+
+  // Delete BT semaphore and clear handles to prevent UAF on concurrent exit.
   if (rsi_driver_cb->bt_common_cb->bt_cmd_sem) {
-    osSemaphoreDelete(rsi_driver_cb->bt_common_cb->bt_cmd_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->bt_common_cb->bt_cmd_sem;
+    rsi_driver_cb->bt_common_cb->bt_cmd_sem = NULL;
+    osSemaphoreDelete(sem);
   }
 
   if (rsi_driver_cb->bt_common_cb->bt_sem) {
-    osSemaphoreDelete(rsi_driver_cb->bt_common_cb->bt_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->bt_common_cb->bt_sem;
+    rsi_driver_cb->bt_common_cb->bt_sem = NULL;
+    osSemaphoreDelete(sem);
   }
 
   if (rsi_driver_cb->ble_cb->bt_cmd_sem) {
-    osSemaphoreDelete(rsi_driver_cb->ble_cb->bt_cmd_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->ble_cb->bt_cmd_sem;
+    rsi_driver_cb->ble_cb->bt_cmd_sem = NULL;
+    osSemaphoreDelete(sem);
   }
 
   if (rsi_driver_cb->ble_cb->bt_sem) {
-    osSemaphoreDelete(rsi_driver_cb->ble_cb->bt_sem);
+    osSemaphoreId_t sem = rsi_driver_cb->ble_cb->bt_sem;
+    rsi_driver_cb->ble_cb->bt_sem = NULL;
+    osSemaphoreDelete(sem);
   }
   if (rsi_driver_cb->ble_cb->ble_buff_total_mutex) {
-    osMutexDelete(rsi_driver_cb->ble_cb->ble_buff_total_mutex);
+    osMutexId_t mtx = rsi_driver_cb->ble_cb->ble_buff_total_mutex;
+    rsi_driver_cb->ble_cb->ble_buff_total_mutex = NULL;
+    osMutexDelete(mtx);
   }
 
   rsi_driver_cb->device_state = RSI_DEVICE_STATE_NONE;
@@ -224,6 +267,9 @@ int32_t rsi_ble_driver_deinit(void)
   return RSI_SUCCESS;
 }
 
+/** @addtogroup BT-BLE
+* @{
+*/
 /*==============================================*/
 /**
  * @brief      Enable BLE at runtime. See @ref rsi_ble_enable() in rsi_common_apis.h for
@@ -297,6 +343,7 @@ int32_t rsi_ble_disable(void)
 
   return (int32_t)status;
 }
+/** @} */
 
 /*==============================================*/
 /**

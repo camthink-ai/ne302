@@ -603,6 +603,7 @@ static int setdate_cmd(int argc, char* argv[])
     return 0;
 }
 
+#if ENABLE_DEBUG_CLI
 static int settimestamp_cmd(int argc, char* argv[]) 
 {
     if(argc != 2){
@@ -612,6 +613,7 @@ static int settimestamp_cmd(int argc, char* argv[])
     rtc_set_timeStamp(atoi(argv[1]));
     return 0;
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 static int settimezone_cmd(int argc, char* argv[]) 
 {
@@ -626,7 +628,9 @@ static int settimezone_cmd(int argc, char* argv[])
 debug_cmd_reg_t rtc_cmd_table[] = {
     {"date",      "The current time",      date_cmd},
     {"setdate",   "Set RTC time",          setdate_cmd},
+#if ENABLE_DEBUG_CLI
     {"settimestamp", "Set timestamp",      settimestamp_cmd},
+#endif
     {"settimezone", "Set timezone",      settimezone_cmd},
 };
 

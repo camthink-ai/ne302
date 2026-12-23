@@ -41,12 +41,25 @@ interface MqttStatus {
   version: string;
 }
 
+export interface MqttAdvanced {
+  keepalive: number;
+  timeout_ms: number;
+  state_topic?: string;
+  effective_state_topic?: string;
+  remote_cmd_enable: boolean;
+  remote_cmd_listen_ms: number;
+  chunk_enable: boolean;
+  chunk_threshold: number;
+  chunk_size: number;
+}
+
 export interface SetMqttConfigReq {
   authentication: MqttAuthentication;
   connection: MqttConnection;
   qos: MqttQos;
   topics: MqttTopics;
   status: MqttStatus;
+  advanced?: MqttAdvanced;
 }
 
 export interface WebhookConfig {

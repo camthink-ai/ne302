@@ -737,8 +737,8 @@ int usb_hc_init(struct usbh_bus *bus)
     }
 
     USB_LOG_INFO("dwc2 has %d channels and dfifo depth(32-bit words) is %d\r\n",
-                 g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels,
-                 g_dwc2_hcd[bus->hcd.hcd_id].user_params.total_fifo_size);
+                 (int)g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels,
+                 (int)g_dwc2_hcd[bus->hcd.hcd_id].user_params.total_fifo_size);
 
     USB_ASSERT_MSG(g_dwc2_hcd[bus->hcd.hcd_id].hw_params.arch == GHWCFG2_INT_DMA_ARCH, "This dwc2 version does not support dma mode, so stop working");
     USB_ASSERT_MSG((g_dwc2_hcd[bus->hcd.hcd_id].user_params.host_rx_fifo_size +
@@ -1057,6 +1057,17 @@ int usbh_submit_urb(struct usbh_urb *urb)
         return -USB_ERR_NOMEM;
     }
 
+    /* NE302 local patch #11: the per-channel waitsem is shared by every URB
+     * that lands on this channel and nothing drains a token nobody took. A
+     * stale token (a URB signalled twice: kill racing completion, a re-entered
+     * IRQ handler) makes the next sync URB on this channel wake BEFORE it
+     * completes and return -USB_ERR_BUSY while the hardware is still
+     * transferring. The current URB is not armed yet, so any token here is
+     * stale by definition. */
+    chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx];
+    while (usb_osal_sem_take(chan->waitsem, 0) == 0) {
+    }
+
     flags = usb_osal_enter_critical_section();
 
     chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx];
@@ -1125,13 +1136,29 @@ int usbh_submit_urb(struct usbh_urb *urb)
         }
         urb->timeout = 0;
         ret = urb->errorcode;
-        /* we can free chan when waitsem is done */
+        /* we can free chan when waitsem is done (the IRQ handler already
+         * detached the URB, see dwc2_urb_waitup) */
         dwc2_chan_free(chan);
     }
     return ret;
 errout_timeout:
+    /* NE302 local patch #11: decide under a closed interrupt window so the
+     * IRQ handler cannot complete the URB between our test and the release.
+     * hcpriv still set: in flight -> halt and release. hcpriv cleared: the
+     * IRQ completed it since the timeout (timeout was still set, so it took
+     * the sem_give path and left the channel to us) -> release only. Going
+     * through usbh_kill_urb() would leak the channel in the second case. */
+    flags = usb_osal_enter_critical_section();
     urb->timeout = 0;
-    usbh_kill_urb(urb);
+    if (urb->hcpriv != NULL) {
+        dwc2_halt(bus, chan->chidx);
+        urb->errorcode = -USB_ERR_SHUTDOWN;
+    }
+    dwc2_chan_free(chan);
+    usb_osal_leave_critical_section(flags);
+    if (urb->complete) {
+        urb->complete(urb->arg, urb->errorcode);
+    }
     return ret;
 }
 
@@ -1177,6 +1204,17 @@ static inline void dwc2_urb_waitup(struct usbh_urb *urb)
     chan = (struct dwc2_chan *)urb->hcpriv;
 
     if (urb->timeout) {
+        /* NE302 local patch #11: the submitter releases the channel only
+         * after waking, so without this a re-entered IRQ handler (the core
+         * raising its own CHH right after the XFRC-without-CHH early
+         * completion, or any late interrupt) still found chan->urb == urb
+         * and completed the SAME URB a second time: actual_length doubled
+         * (RNDIS "Error rndis packet message offset:98 remain:98") and the
+         * second sem_give left a stale token that made the next URB on this
+         * channel return -USB_ERR_BUSY. Detach first; the handlers drop
+         * completions for a detached channel, usbh_kill_urb() ignores it. */
+        chan->urb = NULL;
+        urb->hcpriv = NULL;
         usb_osal_sem_give(chan->waitsem);
     } else {
         dwc2_chan_free(chan);
@@ -1232,6 +1270,15 @@ static void dwc2_inchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
 
         usb_dcache_invalidate((uintptr_t)urb->transfer_buffer, USB_ALIGN_UP(urb->actual_length, CONFIG_USB_ALIGN_SIZE));
         urb->errorcode = 0;
+
+        /* NE302 local patch #11: the core can finish its own halt (CHH) between
+         * our HCINT read and dwc2_halt(), which then early-returns on a
+         * disabled channel WITHOUT masking or clearing anything. XFRC|CHH stayed
+         * pending and unmasked, the IRQ re-entered before the submitter could
+         * release the channel, and the SAME URB was completed twice. Close this
+         * channel's interrupt source here; dwc2_chan_init() re-opens it. */
+        USB_OTG_HC(ch_num)->HCINTMSK = 0U;
+        USB_OTG_HC(ch_num)->HCINT = chan_intstatus;
 
         dwc2_halt(bus, ch_num);   /* park the channel before freeing it */
         dwc2_urb_waitup(urb);     /* callback re-arms on a clean channel */
@@ -1384,6 +1431,15 @@ static void dwc2_outchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
     chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
     urb = chan->urb;
     //printf("s2:%08x\r\n", chan_intstatus);
+
+    /* NE302 local patch #11: same guard as the IN handler. A sync URB is
+     * detached by its completion and released by its submitter afterwards;
+     * a late interrupt (the OUT completion of a control transfer is followed
+     * by its status stage on the same channel) must not touch it again. */
+    if (urb == NULL) {
+        USB_OTG_HC(ch_num)->HCINT = chan_intstatus;
+        return;
+    }
 
     if (chan_intstatus & USB_OTG_HCINT_CHH) {
         USB_OTG_HC(ch_num)->HCINT = chan_intstatus;

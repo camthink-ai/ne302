@@ -23,6 +23,7 @@
 #include "service_init.h"
 #include "common_utils.h"
 #include "device_service.h"
+#include "remote_cmd.h"
 /* ==================== MQTT Service Context ==================== */
 
 #define MQTT_SERVICE_VERSION "1.0.0"
@@ -71,26 +72,19 @@ typedef struct {
     ms_mqtt_config_t base_config;              // MQTT configuration
     
     // Topic configuration
-    char data_receive_topic[MAX_TOPIC_LENGTH];    // Data receive topic
+    char data_receive_topic[MAX_TOPIC_LENGTH];    // Data receive topic (also control command topic)
     char data_report_topic[MAX_TOPIC_LENGTH];     // Data report topic
-    char status_topic[MAX_TOPIC_LENGTH];          // Status topic
-    char command_topic[MAX_TOPIC_LENGTH];         // Command topic
+    char status_topic[MAX_TOPIC_LENGTH];          // Optional custom state/presence topic
     
     // QoS configuration
     uint8_t data_receive_qos;                    // Data receive QoS (0-2)
     uint8_t data_report_qos;                     // Data report QoS (0-2)
     uint8_t status_qos;                          // Status QoS (0-2)
-    uint8_t command_qos;                         // Command QoS (0-2)
     
     // Auto subscription
     aicam_bool_t auto_subscribe_receive;         // Auto subscribe to receive topic
-    aicam_bool_t auto_subscribe_command;         // Auto subscribe to command topic
     
     // Message configuration
-    aicam_bool_t enable_status_report;           // Enable status reporting
-    uint32_t status_report_interval_ms;          // Status report interval (ms)
-    aicam_bool_t enable_heartbeat;               // Enable heartbeat
-    uint32_t heartbeat_interval_ms;              // Heartbeat interval (ms)
     uint8_t report_content;                      // Report content mode (mqtt_report_content_t)
 
     // Continuous AI telemetry
@@ -100,6 +94,13 @@ typedef struct {
     uint8_t telemetry_format;                    // Payload format (mqtt_telemetry_format_t)
     uint16_t telemetry_batch_ms;                 // Longest a beat waits in a batch (0 = off)
     uint16_t telemetry_batch_bytes;              // Batch payload cap in bytes
+
+    // Remote command & chunking advanced config (mirrored from persistent config)
+    aicam_bool_t remote_cmd_enable;
+    uint32_t remote_cmd_listen_ms;
+    aicam_bool_t chunk_enable;
+    uint32_t chunk_threshold;
+    uint32_t chunk_size;
 } mqtt_service_extended_config_t;
 
 typedef struct {
@@ -131,7 +132,8 @@ typedef struct {
     
     // Auto subscription status
     aicam_bool_t receive_topic_subscribed;
-    aicam_bool_t command_topic_subscribed;
+    aicam_bool_t lwt_armed;
+    volatile aicam_bool_t suppress_ack_queue;
     
     // MQTT connection task
     osThreadId_t connect_task_handle;
@@ -140,11 +142,42 @@ typedef struct {
 
 static mqtt_service_context_t g_mqtt_service = {0};
 static uint8_t mqtt_connect_task_stack[1024 * 4] ALIGN_32 IN_PSRAM;
+#if ENABLE_DEBUG_CLI
 static int mqtt_status_cmd(int argc, char* argv[]);
+#endif
 static void auto_subscribe_topics(void);
 static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data);
 static void mqtt_connect_task(void *argument);
 static ms_mqtt_state_t mqtt_client_get_state_si91x(void);
+
+/* Path recorded but payload missing (e.g. user deleted the flash file) —
+ * service stays up so web can re-upload / retarget; do not dial the broker. */
+static aicam_bool_t mqtt_runtime_certs_ready(const ms_mqtt_config_t *cfg)
+{
+    if (!cfg) {
+        return AICAM_FALSE;
+    }
+    if (cfg->authentication.ca_path && cfg->authentication.ca_path[0] != '\0' &&
+        (cfg->authentication.ca_data == NULL || cfg->authentication.ca_len == 0)) {
+        return AICAM_FALSE;
+    }
+    if (cfg->authentication.client_cert_path && cfg->authentication.client_cert_path[0] != '\0' &&
+        (cfg->authentication.client_cert_data == NULL || cfg->authentication.client_cert_len == 0)) {
+        return AICAM_FALSE;
+    }
+    if (cfg->authentication.client_key_path && cfg->authentication.client_key_path[0] != '\0' &&
+        (cfg->authentication.client_key_data == NULL || cfg->authentication.client_key_len == 0)) {
+        return AICAM_FALSE;
+    }
+    aicam_bool_t has_cc = (cfg->authentication.client_cert_data != NULL &&
+                           cfg->authentication.client_cert_len > 0);
+    aicam_bool_t has_ck = (cfg->authentication.client_key_data != NULL &&
+                           cfg->authentication.client_key_len > 0);
+    if (has_cc != has_ck) {
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+}
 
 
 /* ==================== API Type Management ==================== */
@@ -180,7 +213,61 @@ mqtt_api_type_t mqtt_service_get_api_type(void)
  */
 static aicam_result_t mqtt_client_init_ms(const ms_mqtt_config_t *config)
 {
-    g_mqtt_service.mqtt_client.ms_client = ms_mqtt_client_init(config);
+    /* Soft-fail keeps service *_path when the flash file is gone but drops
+     * *_data. ms_mqtt_client_init prefers path and hard-fails on missing
+     * files — strip path only for this call so init can succeed; service
+     * config still has the path so mqtt_runtime_certs_ready() blocks connect. */
+    ms_mqtt_config_t init_cfg = *config;
+    if (init_cfg.authentication.ca_data == NULL || init_cfg.authentication.ca_len == 0) {
+        init_cfg.authentication.ca_path = NULL;
+    }
+    if (init_cfg.authentication.client_cert_data == NULL ||
+        init_cfg.authentication.client_cert_len == 0) {
+        init_cfg.authentication.client_cert_path = NULL;
+    }
+    if (init_cfg.authentication.client_key_data == NULL ||
+        init_cfg.authentication.client_key_len == 0) {
+        init_cfg.authentication.client_key_path = NULL;
+    }
+
+    /* CT-Remote/1 non-symmetric presence LWT (aligned with Birth gating):
+     * - LOW_POWER mode (both deep-sleep wakes and LP config mode) OR remote_cmd_enable==false:
+     *   omit legacy default LWT so LWT never fires without a matching Birth.
+     * - Always-online (full_speed) with remote_cmd_enable==true: replace empty or
+     *   legacy global "aicam/status/offline" with per-device state_topic + structured LWT JSON. */
+    char derived_state_topic[MAX_TOPIC_LENGTH] = {0};
+    static const char k_ct_lwt_msg[] = "{\"ver\":1,\"state\":\"offline\",\"reason\":\"lwt\"}";
+    g_mqtt_service.lwt_armed = AICAM_FALSE;
+    aicam_bool_t is_default_lwt =
+        (!init_cfg.last_will.topic ||
+         init_cfg.last_will.topic[0] == '\0' ||
+         strcmp(init_cfg.last_will.topic, "aicam/status/offline") == 0)
+            ? AICAM_TRUE : AICAM_FALSE;
+    if (is_default_lwt) {
+        power_mode_t pwr = system_service_get_current_power_mode();
+        if (pwr == POWER_MODE_LOW_POWER || !g_mqtt_service.config.remote_cmd_enable) {
+            init_cfg.last_will.topic = NULL;
+            init_cfg.last_will.msg = NULL;
+            init_cfg.last_will.msg_len = 0;
+        } else if (mqtt_service_get_state_topic(derived_state_topic,
+                                                sizeof(derived_state_topic)) == AICAM_OK) {
+            init_cfg.last_will.topic = derived_state_topic;
+            init_cfg.last_will.msg = (char *)k_ct_lwt_msg;
+            init_cfg.last_will.msg_len = 0;
+            init_cfg.last_will.qos = 1;
+            init_cfg.last_will.retain = 1;
+            g_mqtt_service.lwt_armed = AICAM_TRUE;
+            LOG_SVC_INFO("CT-Remote/1 LWT configured on state topic: %s", derived_state_topic);
+        } else {
+            init_cfg.last_will.topic = NULL;
+            init_cfg.last_will.msg = NULL;
+            init_cfg.last_will.msg_len = 0;
+        }
+    } else if (init_cfg.last_will.topic && init_cfg.last_will.topic[0] != '\0') {
+        g_mqtt_service.lwt_armed = AICAM_TRUE;
+    }
+
+    g_mqtt_service.mqtt_client.ms_client = ms_mqtt_client_init(&init_cfg);
     if (!g_mqtt_service.mqtt_client.ms_client) {
         LOG_SVC_ERROR("Failed to initialize MS MQTT client");
         return AICAM_ERROR;
@@ -587,21 +674,6 @@ static void auto_subscribe_topics(void)
             LOG_SVC_ERROR("Failed to auto subscribe to data receive topic: %d", result);
         }
     }
-    
-    // Subscribe to command topic
-    // if (g_mqtt_service.config.auto_subscribe_command && 
-    //     strlen(g_mqtt_service.config.command_topic) > 0) {
-    //     int result = ms_mqtt_client_subscribe_single(g_mqtt_service.mqtt_client,
-    //                                                 g_mqtt_service.config.command_topic,
-    //                                                 g_mqtt_service.config.command_qos);
-    //     if (result >= 0) {
-    //         g_mqtt_service.command_topic_subscribed = AICAM_TRUE;
-    //         LOG_SVC_DEBUG("Auto subscribed to command topic: %s", 
-    //                      g_mqtt_service.config.command_topic);
-    //     } else {
-    //         LOG_SVC_ERROR("Failed to auto subscribe to command topic: %d", result);
-    //     }
-    // }
 }
 
 /**
@@ -625,20 +697,23 @@ static void mqtt_client_event_handler(ms_mqtt_event_data_t *event_data, void *us
             // Set MQTT network connected flag
             service_set_mqtt_net_connected(AICAM_TRUE);
             
-            // Auto subscribe to configured topics (skip in time-optimized mode to save time)
+            // Auto subscribe to configured topics (skip in time-optimized mode to save time
+            // unless remote_cmd listen / OTA boot report needs the downlink).
             wakeup_source_type_t wakeup_source = system_service_get_wakeup_source_type();
             aicam_bool_t requires_time_optimized = system_service_requires_time_optimized_mode(wakeup_source);
-            if (!requires_time_optimized) {
+            if (!requires_time_optimized || remote_cmd_should_subscribe()) {
                 auto_subscribe_topics();
             }
-            
+            /* Wake / reconnect: re-open remote_cmd submit, report pending OTA boot,
+             * and emit 1-shot Birth presence in always_online mode. */
+            remote_cmd_on_mqtt_connected();
+
             break;
             
         case MQTT_EVENT_DISCONNECTED:
             g_mqtt_service.stats.disconnections++;
             g_mqtt_service.stats.current_connections = 0;
             g_mqtt_service.receive_topic_subscribed = AICAM_FALSE;
-            g_mqtt_service.command_topic_subscribed = AICAM_FALSE;
             LOG_SVC_DEBUG("MQTT disconnected from broker");
             
             // Clear MQTT network connected flag
@@ -664,7 +739,7 @@ static void mqtt_client_event_handler(ms_mqtt_event_data_t *event_data, void *us
             /* Push msg_id to ack queue so pipelined callers can match which
              * publish was confirmed. Best-effort: if queue is full (callers
              * not draining), drop oldest to make room. */
-            if (g_mqtt_service.ack_msg_queue) {
+            if (g_mqtt_service.ack_msg_queue && !g_mqtt_service.suppress_ack_queue) {
                 int mid = (int)event_data->msg_id;
                 if (osMessageQueuePut(g_mqtt_service.ack_msg_queue, &mid, 0, 0) != osOK) {
                     int dropped;
@@ -676,6 +751,7 @@ static void mqtt_client_event_handler(ms_mqtt_event_data_t *event_data, void *us
             
         case MQTT_EVENT_SUBSCRIBED:
             g_mqtt_service.stats.subscriptions++;
+            remote_cmd_on_mqtt_subscribed();
             LOG_SVC_DEBUG("MQTT topic subscribed: %s", 
                         event_data->topic ? (char*)event_data->topic : "unknown");
             break;
@@ -844,6 +920,9 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
         strcpy(runtime->authentication.ca_path, persistent->ca_cert_path);
     }
     
+    /* Cert files may be deleted by the user while NVS still records path/len.
+     * Missing files must not fail service init (web cannot fix MQTT otherwise):
+     * keep the path, drop data, and skip auto-connect until restored. */
     if (persistent->ca_cert_len > 0) {
         runtime->authentication.ca_data = (char*)buffer_calloc(1, persistent->ca_cert_len + 1);
         if (!runtime->authentication.ca_data) {
@@ -851,16 +930,18 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
             free_mqtt_config_strings(runtime);
             return AICAM_ERROR_NO_MEMORY;
         }
-        //get data from file
         void *fd = disk_file_fopen(FS_FLASH, persistent->ca_cert_path, "r");
         if (fd == NULL) {
-            LOG_CORE_ERROR("Failed to open ca file: %s", persistent->ca_cert_path);
-            free_mqtt_config_strings(runtime);
-            return AICAM_ERROR_NO_MEMORY;
+            LOG_CORE_WARN("CA file missing: %s (MQTT will not connect until restored)",
+                          persistent->ca_cert_path);
+            buffer_free(runtime->authentication.ca_data);
+            runtime->authentication.ca_data = NULL;
+            runtime->authentication.ca_len = 0;
+        } else {
+            disk_file_fread(FS_FLASH, fd, runtime->authentication.ca_data, persistent->ca_cert_len);
+            disk_file_fclose(FS_FLASH, fd);
+            runtime->authentication.ca_len = persistent->ca_cert_len;
         }
-        disk_file_fread(FS_FLASH, fd, runtime->authentication.ca_data, persistent->ca_cert_len);
-        disk_file_fclose(FS_FLASH, fd);
-        runtime->authentication.ca_len = persistent->ca_cert_len;
     }
     
     // SSL/TLS - Client certificate
@@ -881,16 +962,18 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
             free_mqtt_config_strings(runtime);
             return AICAM_ERROR_NO_MEMORY;
         }
-        //get data from file
         void *fd = disk_file_fopen(FS_FLASH, persistent->client_cert_path, "r");
         if (fd == NULL) {
-            LOG_CORE_ERROR("Failed to open client cert file: %s", persistent->client_cert_path);
-            free_mqtt_config_strings(runtime);
-            return AICAM_ERROR_NO_MEMORY;
+            LOG_CORE_WARN("Client cert file missing: %s (MQTT will not connect until restored)",
+                          persistent->client_cert_path);
+            buffer_free(runtime->authentication.client_cert_data);
+            runtime->authentication.client_cert_data = NULL;
+            runtime->authentication.client_cert_len = 0;
+        } else {
+            disk_file_fread(FS_FLASH, fd, runtime->authentication.client_cert_data, persistent->client_cert_len);
+            disk_file_fclose(FS_FLASH, fd);
+            runtime->authentication.client_cert_len = persistent->client_cert_len;
         }
-        disk_file_fread(FS_FLASH, fd, runtime->authentication.client_cert_data, persistent->client_cert_len);
-        disk_file_fclose(FS_FLASH, fd);
-        runtime->authentication.client_cert_len = persistent->client_cert_len;
     }
     
     // SSL/TLS - Client key
@@ -911,16 +994,18 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
             free_mqtt_config_strings(runtime);
             return AICAM_ERROR_NO_MEMORY;
         }
-        //get data from file
         void *fd = disk_file_fopen(FS_FLASH, persistent->client_key_path, "r");
         if (fd == NULL) {
-            LOG_CORE_ERROR("Failed to open client key file: %s", persistent->client_key_path);
-            free_mqtt_config_strings(runtime);
-            return AICAM_ERROR_NO_MEMORY;
+            LOG_CORE_WARN("Client key file missing: %s (MQTT will not connect until restored)",
+                          persistent->client_key_path);
+            buffer_free(runtime->authentication.client_key_data);
+            runtime->authentication.client_key_data = NULL;
+            runtime->authentication.client_key_len = 0;
+        } else {
+            disk_file_fread(FS_FLASH, fd, runtime->authentication.client_key_data, persistent->client_key_len);
+            disk_file_fclose(FS_FLASH, fd);
+            runtime->authentication.client_key_len = persistent->client_key_len;
         }
-        disk_file_fread(FS_FLASH, fd, runtime->authentication.client_key_data, persistent->client_key_len);
-        disk_file_fclose(FS_FLASH, fd);
-        runtime->authentication.client_key_len = persistent->client_key_len;
     }
     
     runtime->authentication.is_verify_hostname = persistent->verify_hostname;
@@ -1101,23 +1186,16 @@ static aicam_result_t mqtt_config_persistent_to_runtime(const mqtt_service_confi
     strcpy(runtime->data_receive_topic, persistent->data_receive_topic);
     strcpy(runtime->data_report_topic, persistent->data_report_topic);
     strcpy(runtime->status_topic, persistent->status_topic);
-    strcpy(runtime->command_topic, persistent->command_topic);
 
     //copy QoS configuration
     runtime->data_receive_qos = persistent->data_receive_qos;
     runtime->data_report_qos = persistent->data_report_qos;
     runtime->status_qos = persistent->status_qos;
-    runtime->command_qos = persistent->command_qos;
 
     //copy auto subscription configuration
     runtime->auto_subscribe_receive = persistent->auto_subscribe_receive;
-    runtime->auto_subscribe_command = persistent->auto_subscribe_command;
 
     //copy message configuration
-    runtime->enable_status_report = persistent->enable_status_report;
-    runtime->status_report_interval_ms = persistent->status_report_interval_ms;
-    runtime->enable_heartbeat = persistent->enable_heartbeat;
-    runtime->heartbeat_interval_ms = persistent->heartbeat_interval_ms;
     runtime->report_content = persistent->report_content;
 
     //copy telemetry configuration
@@ -1127,6 +1205,13 @@ static aicam_result_t mqtt_config_persistent_to_runtime(const mqtt_service_confi
     runtime->telemetry_format = persistent->telemetry_format;
     runtime->telemetry_batch_ms = persistent->telemetry_batch_ms;
     runtime->telemetry_batch_bytes = persistent->telemetry_batch_bytes;
+
+    //copy advanced configuration
+    runtime->remote_cmd_enable = persistent->remote_cmd_enable;
+    runtime->remote_cmd_listen_ms = persistent->remote_cmd_listen_ms;
+    runtime->chunk_enable = persistent->chunk_enable;
+    runtime->chunk_threshold = persistent->chunk_threshold;
+    runtime->chunk_size = persistent->chunk_size;
 
     return AICAM_OK;
 }
@@ -1148,23 +1233,16 @@ static aicam_result_t mqtt_config_runtime_to_persistent(const mqtt_service_exten
     strcpy(persistent->data_receive_topic, runtime->data_receive_topic);
     strcpy(persistent->data_report_topic, runtime->data_report_topic);
     strcpy(persistent->status_topic, runtime->status_topic);
-    strcpy(persistent->command_topic, runtime->command_topic);
 
     //copy QoS configuration
     persistent->data_receive_qos = runtime->data_receive_qos;
     persistent->data_report_qos = runtime->data_report_qos;
     persistent->status_qos = runtime->status_qos;
-    persistent->command_qos = runtime->command_qos;
 
     //copy auto subscription configuration
     persistent->auto_subscribe_receive = runtime->auto_subscribe_receive;
-    persistent->auto_subscribe_command = runtime->auto_subscribe_command;
 
     //copy message configuration
-    persistent->enable_status_report = runtime->enable_status_report;
-    persistent->status_report_interval_ms = runtime->status_report_interval_ms;
-    persistent->enable_heartbeat = runtime->enable_heartbeat;
-    persistent->heartbeat_interval_ms = runtime->heartbeat_interval_ms;
     persistent->report_content = runtime->report_content;
 
     //copy telemetry configuration
@@ -1174,6 +1252,13 @@ static aicam_result_t mqtt_config_runtime_to_persistent(const mqtt_service_exten
     persistent->telemetry_format = runtime->telemetry_format;
     persistent->telemetry_batch_ms = runtime->telemetry_batch_ms;
     persistent->telemetry_batch_bytes = runtime->telemetry_batch_bytes;
+
+    //copy advanced configuration
+    persistent->remote_cmd_enable = runtime->remote_cmd_enable;
+    persistent->remote_cmd_listen_ms = runtime->remote_cmd_listen_ms;
+    persistent->chunk_enable = runtime->chunk_enable;
+    persistent->chunk_threshold = runtime->chunk_threshold;
+    persistent->chunk_size = runtime->chunk_size;
 
     return AICAM_OK;
 }
@@ -1249,9 +1334,10 @@ aicam_result_t mqtt_service_init(void *config)
     LOG_SVC_INFO("Data report topic: %s (QoS: %d)", 
                 g_mqtt_service.config.data_report_topic, 
                 g_mqtt_service.config.data_report_qos);
-    LOG_SVC_INFO("Command topic: %s (QoS: %d)", 
-                g_mqtt_service.config.command_topic, 
-                g_mqtt_service.config.command_qos);
+    char init_state_topic[MAX_TOPIC_LENGTH] = {0};
+    if (mqtt_service_get_state_topic(init_state_topic, sizeof(init_state_topic)) == AICAM_OK) {
+        LOG_SVC_INFO("State topic: %s", init_state_topic);
+    }
     
     buffer_free(mqtt_config);
     return AICAM_OK;
@@ -1315,6 +1401,10 @@ aicam_result_t mqtt_service_start(void)
             return result;
         }
         result = mqtt_service_connect();
+        if (result == AICAM_ERROR_CONFIG) {
+            LOG_SVC_WARN("MQTT started without connecting (TLS material incomplete)");
+            return AICAM_OK;
+        }
         if (result != AICAM_OK) {
             LOG_SVC_ERROR("Failed to connect to MQTT broker: %d", result);
             return result;
@@ -1329,13 +1419,15 @@ aicam_result_t mqtt_service_start(void)
             .stack_mem = mqtt_connect_task_stack,
             .stack_size = sizeof(mqtt_connect_task_stack),
         };
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE);
+        g_mqtt_service.connect_task_running = AICAM_TRUE;
         g_mqtt_service.connect_task_handle = osThreadNew(mqtt_connect_task, NULL, &mqtt_connect_task_attributes);
         if (g_mqtt_service.connect_task_handle == NULL) {
             LOG_SVC_ERROR("Failed to create MQTT connection task");
+            g_mqtt_service.connect_task_running = AICAM_FALSE;
             g_mqtt_service.running = AICAM_FALSE;
             return AICAM_ERROR_NO_MEMORY;
         }
-        g_mqtt_service.connect_task_running = AICAM_TRUE;
         LOG_SVC_INFO("MQTT connection task created");
     }
 
@@ -1355,12 +1447,31 @@ aicam_result_t mqtt_service_stop(void)
     }
     
     LOG_SVC_INFO("Stopping MQTT Service...");
+    g_mqtt_service.running = AICAM_FALSE;
     
-    // Stop connection task
+    // Stop connection task cooperatively via stop event (never force-kill mid-lwIP call)
     if (g_mqtt_service.connect_task_handle != NULL) {
+        osThreadId_t task = g_mqtt_service.connect_task_handle;
         g_mqtt_service.connect_task_running = AICAM_FALSE;
-        osThreadTerminate(g_mqtt_service.connect_task_handle);
         g_mqtt_service.connect_task_handle = NULL;
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_TRUE);
+        if (task != osThreadGetId()) {
+            uint32_t wait_start = osKernelGetTickCount();
+            aicam_bool_t exited = AICAM_FALSE;
+            while ((osKernelGetTickCount() - wait_start) < 5000U) {
+                osThreadState_t st = osThreadGetState(task);
+                if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                    exited = AICAM_TRUE;
+                    break;
+                }
+                osDelay(10);
+            }
+            if (!exited) {
+                LOG_SVC_ERROR("MQTT connection task did not exit within 5000ms, force-terminating");
+            }
+            osThreadTerminate(task);
+        }
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE);
         LOG_SVC_INFO("MQTT connection task stopped");
     }
     
@@ -1403,6 +1514,35 @@ aicam_result_t mqtt_service_restart(void)
 
     return mqtt_service_start();
     
+}
+
+aicam_result_t mqtt_service_reload_config(aicam_bool_t restart)
+{
+    mqtt_service_config_t *persistent = (mqtt_service_config_t*)buffer_calloc(1, sizeof(mqtt_service_config_t));
+    aicam_result_t result;
+
+    if (!g_mqtt_service.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    if (persistent == NULL) {
+        return AICAM_ERROR_NO_MEMORY;
+    }
+
+    // The persistent config (NVS) was edited by someone else: sync the runtime copy
+    result = json_config_get_mqtt_service_config(persistent);
+    if (result == AICAM_OK) {
+        free_mqtt_config_strings(&g_mqtt_service.config.base_config);
+        result = mqtt_config_persistent_to_runtime(persistent, &g_mqtt_service.config);
+    }
+    buffer_free(persistent);
+
+    if (result != AICAM_OK) {
+        return result;
+    }
+    if (restart && g_mqtt_service.running) {
+        return mqtt_service_restart();
+    }
+    return AICAM_OK;
 }
 
 aicam_result_t mqtt_service_deinit(void)
@@ -1486,6 +1626,11 @@ aicam_result_t mqtt_service_connect(void)
     if (!g_mqtt_service.initialized || !g_mqtt_service.running) {
         LOG_SVC_ERROR("MQTT service is not initialized or running");
         return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    if (!mqtt_runtime_certs_ready(&g_mqtt_service.config.base_config)) {
+        LOG_SVC_WARN("MQTT TLS material incomplete (missing CA/client cert/key file); skip connect");
+        return AICAM_ERROR_CONFIG;
     }
     
     // Check client initialization based on API type
@@ -1703,8 +1848,14 @@ int mqtt_service_publish_status(const char *status)
     if (!status) {
         return MQTT_ERR_INVALID_ARG;
     }
+
+    char state_topic[MAX_TOPIC_LENGTH] = {0};
+    if (mqtt_service_get_state_topic(state_topic, sizeof(state_topic)) != AICAM_OK ||
+        state_topic[0] == '\0') {
+        return MQTT_ERR_INVALID_STATE;
+    }
     
-    return mqtt_service_publish_string(g_mqtt_service.config.status_topic, 
+    return mqtt_service_publish_string(state_topic, 
                                     status, 
                                     g_mqtt_service.config.status_qos, 
                                     1);  // Retain status messages
@@ -2200,6 +2351,9 @@ aicam_result_t mqtt_service_set_config(const ms_mqtt_config_t *config)
         LOG_SVC_ERROR("Failed to allocate memory for MQTT service configuration");
         return AICAM_ERROR_NO_MEMORY;
     }
+    /* Seed with current persistent config so fields not mirrored in the
+     * runtime struct (remote_cmd_*) are not wiped to zero on save. */
+    (void)json_config_get_mqtt_service_config(mqtt_config);
     mqtt_config_runtime_to_persistent(&g_mqtt_service.config, mqtt_config);
     json_config_set_mqtt_service_config(mqtt_config);
     buffer_free(mqtt_config);
@@ -2230,21 +2384,12 @@ aicam_result_t mqtt_service_get_topic_config(mqtt_service_topic_config_t *config
     strncpy(config->status_topic, g_mqtt_service.config.status_topic, sizeof(config->status_topic) - 1);
     config->status_topic[sizeof(config->status_topic) - 1] = '\0';
     
-    strncpy(config->command_topic, g_mqtt_service.config.command_topic, sizeof(config->command_topic) - 1);
-    config->command_topic[sizeof(config->command_topic) - 1] = '\0';
-    
     config->data_receive_qos = g_mqtt_service.config.data_receive_qos;
     config->data_report_qos = g_mqtt_service.config.data_report_qos;
     config->status_qos = g_mqtt_service.config.status_qos;
-    config->command_qos = g_mqtt_service.config.command_qos;
     
     config->auto_subscribe_receive = g_mqtt_service.config.auto_subscribe_receive;
-    config->auto_subscribe_command = g_mqtt_service.config.auto_subscribe_command;
     
-    config->enable_status_report = g_mqtt_service.config.enable_status_report;
-    config->status_report_interval_ms = g_mqtt_service.config.status_report_interval_ms;
-    config->enable_heartbeat = g_mqtt_service.config.enable_heartbeat;
-    config->heartbeat_interval_ms = g_mqtt_service.config.heartbeat_interval_ms;
     config->report_content = g_mqtt_service.config.report_content;
 
     config->telemetry_enabled = g_mqtt_service.config.telemetry_enabled;
@@ -2281,21 +2426,12 @@ aicam_result_t mqtt_service_set_topic_config(const mqtt_service_topic_config_t *
     strncpy(g_mqtt_service.config.status_topic, config->status_topic, sizeof(g_mqtt_service.config.status_topic) - 1);
     g_mqtt_service.config.status_topic[sizeof(g_mqtt_service.config.status_topic) - 1] = '\0';
     
-    strncpy(g_mqtt_service.config.command_topic, config->command_topic, sizeof(g_mqtt_service.config.command_topic) - 1);
-    g_mqtt_service.config.command_topic[sizeof(g_mqtt_service.config.command_topic) - 1] = '\0';
-    
     g_mqtt_service.config.data_receive_qos = config->data_receive_qos;
     g_mqtt_service.config.data_report_qos = config->data_report_qos;
     g_mqtt_service.config.status_qos = config->status_qos;
-    g_mqtt_service.config.command_qos = config->command_qos;
     
     g_mqtt_service.config.auto_subscribe_receive = config->auto_subscribe_receive;
-    g_mqtt_service.config.auto_subscribe_command = config->auto_subscribe_command;
     
-    g_mqtt_service.config.enable_status_report = config->enable_status_report;
-    g_mqtt_service.config.status_report_interval_ms = config->status_report_interval_ms;
-    g_mqtt_service.config.enable_heartbeat = config->enable_heartbeat;
-    g_mqtt_service.config.heartbeat_interval_ms = config->heartbeat_interval_ms;
     g_mqtt_service.config.report_content = config->report_content;
 
     g_mqtt_service.config.telemetry_enabled = config->telemetry_enabled;
@@ -2310,6 +2446,70 @@ aicam_result_t mqtt_service_set_topic_config(const mqtt_service_topic_config_t *
     LOG_SVC_DEBUG("MQTT service topic configuration updated");
 
     return AICAM_OK;
+}
+
+aicam_result_t mqtt_service_get_advanced_config(mqtt_service_advanced_config_t *config)
+{
+    if (!config) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    if (!g_mqtt_service.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    config->remote_cmd_enable = g_mqtt_service.config.remote_cmd_enable;
+    config->remote_cmd_listen_ms = g_mqtt_service.config.remote_cmd_listen_ms;
+    config->chunk_enable = g_mqtt_service.config.chunk_enable;
+    config->chunk_threshold = g_mqtt_service.config.chunk_threshold;
+    config->chunk_size = g_mqtt_service.config.chunk_size;
+    return AICAM_OK;
+}
+
+aicam_result_t mqtt_service_set_advanced_config(const mqtt_service_advanced_config_t *config)
+{
+    if (!config) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    if (!g_mqtt_service.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    g_mqtt_service.config.remote_cmd_enable = config->remote_cmd_enable ? AICAM_TRUE : AICAM_FALSE;
+    g_mqtt_service.config.remote_cmd_listen_ms =
+        (config->remote_cmd_listen_ms > 15000u) ? 15000u : config->remote_cmd_listen_ms;
+    g_mqtt_service.config.chunk_enable = config->chunk_enable ? AICAM_TRUE : AICAM_FALSE;
+
+    uint32_t th = config->chunk_threshold;
+    if (th < MQTT_CHUNK_THRESHOLD_MIN) th = MQTT_CHUNK_THRESHOLD_MIN;
+    else if (th > MQTT_CHUNK_THRESHOLD_MAX) th = MQTT_CHUNK_THRESHOLD_MAX;
+    g_mqtt_service.config.chunk_threshold = th;
+
+    uint32_t sz = config->chunk_size;
+    if (sz < MQTT_CHUNK_SIZE_MIN) sz = MQTT_CHUNK_SIZE_MIN;
+    else if (sz > MQTT_CHUNK_SIZE_MAX) sz = MQTT_CHUNK_SIZE_MAX;
+    g_mqtt_service.config.chunk_size = sz;
+
+    return AICAM_OK;
+}
+
+void mqtt_service_reload_advanced_config(void)
+{
+    if (!g_mqtt_service.initialized) {
+        return;
+    }
+    mqtt_service_config_t *persist = (mqtt_service_config_t *)buffer_calloc(1, sizeof(*persist));
+    if (!persist) {
+        return;
+    }
+    if (json_config_get_mqtt_service_config(persist) == AICAM_OK) {
+        mqtt_service_advanced_config_t adv = {
+            .remote_cmd_enable = persist->remote_cmd_enable,
+            .remote_cmd_listen_ms = persist->remote_cmd_listen_ms,
+            .chunk_enable = persist->chunk_enable,
+            .chunk_threshold = persist->chunk_threshold,
+            .chunk_size = persist->chunk_size,
+        };
+        (void)mqtt_service_set_advanced_config(&adv);
+    }
+    buffer_free(persist);
 }
 
 /**
@@ -2478,8 +2678,13 @@ aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bo
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
-    if(g_mqtt_service.config.data_report_qos == 0){
-        //if qos is 0, just wait for timeout
+    if (event_id == MQTT_EVENT_CONNECTED && mqtt_service_is_connected()) {
+        return AICAM_OK;
+    }
+
+    if (event_id == MQTT_EVENT_PUBLISHED &&
+        g_mqtt_service.config.data_report_qos == 0) {
+        // QoS 0 has no PUBACK; brief delay for socket flush
         osDelay(2000);
         return AICAM_OK;
     }
@@ -2651,6 +2856,7 @@ aicam_bool_t mqtt_service_is_initialized(void)
 
 /* ==================== CLI Commands ==================== */
 
+#if ENABLE_DEBUG_CLI
 /**
  * @brief CLI command: mqtt status
  */
@@ -2711,16 +2917,15 @@ static int mqtt_status_cmd(int argc, char* argv[])
         g_mqtt_service.config.data_receive_qos);
     printf("Data Report: %s (QoS: %d)\r\n", g_mqtt_service.config.data_report_topic, 
         g_mqtt_service.config.data_report_qos);
-    printf("Status: %s (QoS: %d)\r\n", g_mqtt_service.config.status_topic, 
+    char eff_st[MAX_TOPIC_LENGTH] = {0};
+    (void)mqtt_service_get_state_topic(eff_st, sizeof(eff_st));
+    printf("State: %s (custom=%s, QoS: %d)\r\n", eff_st,
+        g_mqtt_service.config.status_topic[0] ? g_mqtt_service.config.status_topic : "<auto>",
         g_mqtt_service.config.status_qos);
-    printf("Command: %s (QoS: %d)\r\n", g_mqtt_service.config.command_topic, 
-        g_mqtt_service.config.command_qos);
     
     printf("\r\n--- Auto Subscription ---\r\n");
     printf("Receive Topic: %s\r\n", g_mqtt_service.config.auto_subscribe_receive ? "Enabled" : "Disabled");
-    printf("Command Topic: %s\r\n", g_mqtt_service.config.auto_subscribe_command ? "Enabled" : "Disabled");
     printf("Receive Subscribed: %s\r\n", g_mqtt_service.receive_topic_subscribed ? "Yes" : "No");
-    printf("Command Subscribed: %s\r\n", g_mqtt_service.command_topic_subscribed ? "Yes" : "No");
     
     printf("=======================================================\r\n\r\n");
     
@@ -3170,6 +3375,7 @@ static int mqtt_cmd(int argc, char* argv[])
         return -1;
     }
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 /* ==================== Image Upload with AI Results ==================== */
 
@@ -3202,14 +3408,15 @@ static int base64_encode(const uint8_t *input, uint32_t input_len, char *output,
     uint8_t a, b, c;
     
     while (i < input_len) {
+        uint32_t rem = input_len - i;
         a = input[i++];
-        b = (i < input_len) ? input[i++] : 0;
-        c = (i < input_len) ? input[i++] : 0;
+        b = (rem > 1) ? input[i++] : 0;
+        c = (rem > 2) ? input[i++] : 0;
         
         output[j++] = base64_table[(a >> 2) & 0x3F];
         output[j++] = base64_table[((a << 4) & 0x30) | ((b >> 4) & 0x0F)];
-        output[j++] = (i > input_len + 1) ? '=' : base64_table[((b << 2) & 0x3C) | ((c >> 6) & 0x03)];
-        output[j++] = (i > input_len) ? '=' : base64_table[c & 0x3F];
+        output[j++] = (rem < 2) ? '=' : base64_table[((b << 2) & 0x3C) | ((c >> 6) & 0x03)];
+        output[j++] = (rem < 3) ? '=' : base64_table[c & 0x3F];
     }
     
     output[j] = '\0';
@@ -3275,24 +3482,13 @@ static int base64_encode_image(const uint8_t *input, uint32_t input_len,
         return -1;
     }
 
-    // Base64 encode
-    uint32_t i = 0, j = 0;
-    uint8_t a, b, c;
-
-    while (i < input_len)
+    int encoded = base64_encode(input, input_len, data_start, output_len);
+    if (encoded < 0)
     {
-        a = input[i++];
-        b = (i < input_len) ? input[i++] : 0;
-        c = (i < input_len) ? input[i++] : 0;
-
-        data_start[j++] = base64_table[(a >> 2) & 0x3F];
-        data_start[j++] = base64_table[((a << 4) & 0x30) | ((b >> 4) & 0x0F)];
-        data_start[j++] = (i > input_len + 1) ? '=' : base64_table[((b << 2) & 0x3C) | ((c >> 6) & 0x03)];
-        data_start[j++] = (i > input_len) ? '=' : base64_table[c & 0x3F];
+        return -1;
     }
 
-    data_start[j] = '\0';
-    return prefix_len + j;
+    return (int)prefix_len + encoded;
 }
 
 /**
@@ -3317,6 +3513,8 @@ aicam_result_t mqtt_service_generate_image_id(char *image_id, const char *prefix
 
 /**
  * @brief Initialize mqtt_ai_result_t structure
+ * @details Deep-copies nn_result so MQTT/serialize paths own a frozen snapshot
+ *          and cannot race the live postprocess buffer.
  */
 aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
                                         const nn_result_t *nn_result,
@@ -3345,9 +3543,12 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
     
     mqtt_result->inference_time_ms = inference_time_ms;
     
-    // Copy AI result if provided
+    /* Deep-copy AI result so detect pointers are owned by mqtt_result */
     if (nn_result) {
-        memcpy(&mqtt_result->ai_result, nn_result, sizeof(nn_result_t));
+        if (nn_result_deep_copy(&mqtt_result->ai_result, nn_result) != 0) {
+            memset(mqtt_result, 0, sizeof(*mqtt_result));
+            return AICAM_ERROR_NO_MEMORY;
+        }
     }
     
     // Get thresholds from nn module
@@ -3358,6 +3559,15 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
     mqtt_result->nms_threshold = nms_threshold;
     
     return AICAM_OK;
+}
+
+void mqtt_service_release_ai_result(mqtt_ai_result_t *mqtt_result)
+{
+    if (!mqtt_result) {
+        return;
+    }
+    nn_result_release(&mqtt_result->ai_result);
+    memset(mqtt_result, 0, sizeof(*mqtt_result));
 }
 
 /**
@@ -3500,19 +3710,20 @@ int mqtt_service_publish_image_with_ai(const char *topic,
         cJSON_AddItemToObject(root, "metadata", meta_json);
     }
 
-    //Add device info (lightweight — cached, no storage scan)
-    device_info_config_t* device_info = (device_info_config_t*)buffer_calloc(1, sizeof(device_info_config_t));
-    aicam_result_t ret = device_service_get_cached_info(device_info);
-    if (ret != AICAM_OK) {
-        LOG_SVC_ERROR("Failed to get device information: %d", ret);
+    // Add device info (lightweight — cached, no storage scan)
+    device_info_config_t *device_info = (device_info_config_t *)buffer_calloc(1, sizeof(device_info_config_t));
+    if (device_info) {
+        aicam_result_t ret = device_service_get_cached_info(device_info);
+        if (ret == AICAM_OK) {
+            cJSON *device_json = create_device_info_json(device_info);
+            if (device_json) {
+                cJSON_AddItemToObject(root, "device_info", device_json);
+            }
+        } else {
+            LOG_SVC_WARN("Failed to get cached device info (%d), publishing image without it", ret);
+        }
         buffer_free(device_info);
-        return MQTT_ERR_INVALID_ARG;
     }
-    cJSON *device_json = create_device_info_json(device_info);
-    if (device_json) {
-        cJSON_AddItemToObject(root, "device_info", device_json);
-    }
-    buffer_free(device_info);
     
     // Add AI result if provided
     if (ai_result && ai_result->ai_result.is_valid) {
@@ -3656,6 +3867,26 @@ int mqtt_service_publish_ai_result(const char *topic,
     return result;
 }
 
+static int mqtt_wait_outbox_room(int qos, int max_allowed, uint32_t timeout_ms)
+{
+    if (qos <= 0) {
+        return 0;
+    }
+    uint32_t t0 = (uint32_t)rtc_get_uptime_ms();
+    while (mqtt_service_get_outbox_size() > max_allowed) {
+        if (!mqtt_service_is_connected()) {
+            return MQTT_ERR_CONN;
+        }
+        if (((uint32_t)rtc_get_uptime_ms() - t0) >= timeout_ms) {
+            LOG_SVC_WARN("MQTT outbox wait timeout (outbox=%d, max=%d)",
+                         mqtt_service_get_outbox_size(), max_allowed);
+            return MQTT_ERR_LIMIT;
+        }
+        osDelay(20);
+    }
+    return 0;
+}
+
 /**
  * @brief Upload image in chunks (for large images)
  */
@@ -3673,18 +3904,34 @@ int mqtt_service_publish_image_chunked(const char *topic,
     if (!g_mqtt_service.initialized || !g_mqtt_service.running) {
         return MQTT_ERR_INVALID_STATE;
     }
-    
+
+    /* Clamp chunk_size to fit inside tx_buf_size after Base64 + JSON envelope */
+    uint32_t tx_buf = g_mqtt_service.config.base_config.network.tx_buf_size;
+    if (tx_buf == 0) {
+        tx_buf = g_mqtt_service.config.base_config.network.buffer_size;
+    }
+    if (tx_buf > 2048u) {
+        uint32_t max_raw = ((tx_buf - 2048u) / 4u) * 3u;
+        if (max_raw >= MQTT_CHUNK_SIZE_MIN && chunk_size > max_raw) {
+            LOG_SVC_WARN("Clamping chunk_size %u -> %u for tx_buf_size %u",
+                         chunk_size, max_raw, tx_buf);
+            chunk_size = max_raw;
+        }
+    }
     
     // Use default topic if not specified
     const char *publish_topic = topic ? topic : g_mqtt_service.config.data_report_topic;
+    int qos = g_mqtt_service.config.data_report_qos;
+    int outbox_limit = (int)g_mqtt_service.config.base_config.network.outbox_limit;
+    int max_inflight = (outbox_limit > 2) ? (outbox_limit - 2) : 0;
     
     // Calculate total chunks
     uint32_t total_chunks = (image_size + chunk_size - 1) / chunk_size;
     
-    LOG_SVC_INFO("Publishing chunked image: size=%u, chunk_size=%u, total_chunks=%u",
-                image_size, chunk_size, total_chunks);
+    LOG_SVC_INFO("Publishing chunked image: size=%u, chunk_size=%u, total_chunks=%u, qos=%d",
+                image_size, chunk_size, total_chunks, qos);
     
-    // Step 1: Send metadata and AI result
+    // Step 1: Send metadata, device_info, and AI result
     cJSON *header = cJSON_CreateObject();
     if (!header) {
         LOG_SVC_ERROR("Failed to create header JSON");
@@ -3701,6 +3948,18 @@ int mqtt_service_publish_image_chunked(const char *topic,
     cJSON *meta_json = create_metadata_json(metadata);
     if (meta_json) {
         cJSON_AddItemToObject(header, "metadata", meta_json);
+    }
+
+    // Add cached device_info (matches single-shot upload so cloud status stays fresh)
+    device_info_config_t *device_info = (device_info_config_t *)buffer_calloc(1, sizeof(device_info_config_t));
+    if (device_info) {
+        if (device_service_get_cached_info(device_info) == AICAM_OK) {
+            cJSON *device_json = create_device_info_json(device_info);
+            if (device_json) {
+                cJSON_AddItemToObject(header, "device_info", device_json);
+            }
+        }
+        buffer_free(device_info);
     }
     
     // Add AI result if provided
@@ -3722,12 +3981,30 @@ int mqtt_service_publish_image_chunked(const char *topic,
         LOG_SVC_ERROR("Failed to generate header JSON string");
         return MQTT_ERR_MEM;
     }
+
+    if (qos > 0) {
+        /* Drain any prior record PUBACKs before suppressing intermediate chunk
+         * ACKs so pipelined callers never lose a previous image's msg_id. */
+        int wait_rc = mqtt_wait_outbox_room(qos, 0, 30000u);
+        if (wait_rc < 0) {
+            buffer_free(header_str);
+            return wait_rc;
+        }
+        g_mqtt_service.suppress_ack_queue = AICAM_TRUE;
+    } else if (outbox_limit > 0) {
+        int wait_rc = mqtt_wait_outbox_room(qos, max_inflight, 15000u);
+        if (wait_rc < 0) {
+            buffer_free(header_str);
+            return wait_rc;
+        }
+    }
     
     // Publish header
-    int result = mqtt_service_publish_json(publish_topic, header_str, g_mqtt_service.config.data_report_qos, 0);
+    int result = mqtt_service_publish_json(publish_topic, header_str, qos, 0);
     buffer_free(header_str);
     
     if (result < 0) {
+        g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
         LOG_SVC_ERROR("Failed to publish chunked image header: %d", result);
         return result;
     }
@@ -3735,11 +4012,13 @@ int mqtt_service_publish_image_chunked(const char *topic,
     // Step 2: Send image chunks
     uint32_t sent_chunks = 0;
     uint32_t offset = 0;
+    int last_msg_id = result;
     
     // Allocate buffer for chunk Base64 encoding
     uint32_t base64_chunk_len = ((chunk_size + 2) / 3) * 4 + 1;
     char *base64_chunk = (char *)buffer_calloc(1, base64_chunk_len);
     if (!base64_chunk) {
+        g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
         LOG_SVC_ERROR("Failed to allocate Base64 chunk buffer");
         return MQTT_ERR_MEM;
     }
@@ -3776,33 +4055,154 @@ int mqtt_service_publish_image_chunked(const char *topic,
         cJSON_Delete(chunk_json);
         
         if (!chunk_str) {
+            g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
             LOG_SVC_ERROR("Failed to generate chunk JSON string");
             buffer_free(base64_chunk);
             return MQTT_ERR_MEM;
         }
+
+        if (qos > 0) {
+            /* Before the final chunk, drain all prior messages so a single
+             * MQTT_EVENT_PUBLISHED wait after return guarantees full delivery. */
+            aicam_bool_t is_last = (chunk_idx + 1u == total_chunks) ? AICAM_TRUE : AICAM_FALSE;
+            int wait_rc = is_last
+                              ? mqtt_wait_outbox_room(qos, 0, 30000u)
+                              : ((outbox_limit > 0) ? mqtt_wait_outbox_room(qos, max_inflight, 15000u) : 0);
+            if (wait_rc < 0) {
+                g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
+                LOG_SVC_ERROR("Outbox wait failed before chunk %u/%u: %d",
+                              chunk_idx + 1u, total_chunks, wait_rc);
+                buffer_free(chunk_str);
+                buffer_free(base64_chunk);
+                return wait_rc;
+            }
+            if (is_last) {
+                g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
+                (void)mqtt_service_clear_event_flag(MQTT_EVENT_PUBLISHED);
+            }
+        }
         
         // Publish chunk
-        result = mqtt_service_publish_json(publish_topic, chunk_str, g_mqtt_service.config.data_report_qos, 0);
+        result = mqtt_service_publish_json(publish_topic, chunk_str, qos, 0);
         buffer_free(chunk_str);
         
         if (result < 0) {
+            g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
             LOG_SVC_ERROR("Failed to publish chunk %u: %d", chunk_idx, result);
             buffer_free(base64_chunk);
             return result;
         }
         
+        last_msg_id = result;
         sent_chunks++;
         offset += current_chunk_size;
         
         // Small delay to avoid overwhelming the broker
-        osDelay(10);
+        if (chunk_idx + 1u < total_chunks) {
+            osDelay(10);
+        }
     }
     
     buffer_free(base64_chunk);
+    g_mqtt_service.suppress_ack_queue = AICAM_FALSE;
     
-    LOG_SVC_INFO("Successfully published %u chunks", sent_chunks);
+    LOG_SVC_INFO("Successfully published %u chunks (last_msg_id=%d)", sent_chunks, last_msg_id);
     
-    return sent_chunks;
+    return last_msg_id;
+}
+
+int mqtt_service_publish_image_auto(const char *topic,
+                                    const uint8_t *image_data,
+                                    uint32_t image_size,
+                                    const mqtt_image_metadata_t *metadata,
+                                    const mqtt_ai_result_t *ai_result,
+                                    uint32_t override_chunk_size)
+{
+    if (!image_data || image_size == 0 || !metadata) {
+        return MQTT_ERR_INVALID_ARG;
+    }
+    if (!g_mqtt_service.initialized || !g_mqtt_service.running) {
+        return MQTT_ERR_INVALID_STATE;
+    }
+
+    aicam_bool_t chunk_en = g_mqtt_service.config.chunk_enable;
+    uint32_t threshold = g_mqtt_service.config.chunk_threshold;
+    if (threshold < MQTT_CHUNK_THRESHOLD_MIN) {
+        threshold = MQTT_CHUNK_THRESHOLD_MIN;
+    }
+
+    if (chunk_en && image_size >= threshold) {
+        uint32_t actual_chunk = (override_chunk_size > 0)
+                                    ? override_chunk_size
+                                    : g_mqtt_service.config.chunk_size;
+        if (actual_chunk < MQTT_CHUNK_SIZE_MIN) {
+            actual_chunk = MQTT_CHUNK_SIZE_MIN;
+        } else if (actual_chunk > MQTT_CHUNK_SIZE_MAX) {
+            actual_chunk = MQTT_CHUNK_SIZE_MAX;
+        }
+        LOG_SVC_INFO("MQTT image upload: chunked (size=%u >= threshold=%u, chunk=%u)",
+                     image_size, threshold, actual_chunk);
+        return mqtt_service_publish_image_chunked(topic, image_data, image_size,
+                                                  metadata, ai_result, actual_chunk);
+    }
+
+    LOG_SVC_INFO("MQTT image upload: single (size=%u, chunk_en=%d, threshold=%u)",
+                 image_size, (int)chunk_en, threshold);
+    return mqtt_service_publish_image_with_ai(topic, image_data, image_size,
+                                              metadata, ai_result);
+}
+
+aicam_result_t mqtt_service_get_state_topic(char *out, size_t out_len)
+{
+    if (!out || out_len < 16) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    out[0] = '\0';
+
+    /* 1. Explicit custom status_topic (not empty and not legacy global default). */
+    const char *st = g_mqtt_service.config.status_topic;
+    if (st[0] != '\0' && strcmp(st, "aicam/status") != 0) {
+        strncpy(out, st, out_len - 1);
+        out[out_len - 1] = '\0';
+        return AICAM_OK;
+    }
+
+    /* 2. Derive from data_report_topic or data_receive_topic prefix + "/state". */
+    const char *candidates[2] = {
+        g_mqtt_service.config.data_report_topic,
+        g_mqtt_service.config.data_receive_topic
+    };
+    for (int i = 0; i < 2; i++) {
+        const char *src = candidates[i];
+        if (!src || !src[0]) {
+            continue;
+        }
+        const char *cut = strstr(src, "/upload/");
+        if (!cut) cut = strstr(src, "/down/");
+        if (!cut) cut = strstr(src, "/up/");
+        if (cut && cut > src) {
+            size_t prefix_len = (size_t)(cut - src);
+            if (prefix_len + 6 < out_len) {
+                memcpy(out, src, prefix_len);
+                memcpy(out + prefix_len, "/state", 7);
+                return AICAM_OK;
+            }
+        }
+    }
+
+    /* 3. Fallback using client_id suffix or MAC. */
+    if (g_mqtt_service.config.base_config.base.client_id &&
+        g_mqtt_service.config.base_config.base.client_id[0]) {
+        snprintf(out, out_len, "ct/%s/state",
+                 g_mqtt_service.config.base_config.base.client_id);
+        return AICAM_OK;
+    }
+    return AICAM_ERROR;
+}
+
+aicam_bool_t mqtt_service_is_lwt_armed(void)
+{
+    return g_mqtt_service.lwt_armed;
 }
 
 static aicam_bool_t mqtt_build_topics(const char *mac_str, mqtt_service_config_t *cfg)
@@ -3937,26 +4337,43 @@ aicam_result_t mqtt_service_parse_control_cmd(const char *json_message, size_t j
     
     // Initialize command structure
     memset(cmd, 0, sizeof(mqtt_control_cmd_t));
+    cmd->ver = 1;
+
+    cJSON *ver_item = cJSON_GetObjectItem(json, "ver");
+    if (ver_item && cJSON_IsNumber(ver_item) && ver_item->valueint > 0) {
+        cmd->ver = (uint8_t)ver_item->valueint;
+    }
     
     // Extract command type
     cJSON *cmd_item = cJSON_GetObjectItem(json, "cmd");
-    if (!cmd_item || !cJSON_IsString(cmd_item)) {
+    if (!cmd_item || !cJSON_IsString(cmd_item) || !cmd_item->valuestring || !cmd_item->valuestring[0]) {
         LOG_SVC_ERROR("Missing or invalid 'cmd' field in control command");
         cJSON_Delete(json);
         return AICAM_ERROR_INVALID_PARAM;
     }
     
     const char *cmd_str = cmd_item->valuestring;
+    strncpy(cmd->cmd_name, cmd_str, sizeof(cmd->cmd_name) - 1);
+    cmd->cmd_name[sizeof(cmd->cmd_name) - 1] = '\0';
+
     if (strcmp(cmd_str, "capture") == 0) {
         cmd->cmd_type = MQTT_CMD_CAPTURE;
     } else if (strcmp(cmd_str, "sleep") == 0) {
         cmd->cmd_type = MQTT_CMD_SLEEP;
     } else if (strcmp(cmd_str, "task_completed") == 0) {
         cmd->cmd_type = MQTT_CMD_TASK_COMPLETED;
+    } else if (strcmp(cmd_str, "config_report") == 0 || strcmp(cmd_str, "config_get") == 0) {
+        cmd->cmd_type = MQTT_CMD_CONFIG_REPORT;
+    } else if (strcmp(cmd_str, "config_update") == 0 || strcmp(cmd_str, "config_set") == 0) {
+        cmd->cmd_type = MQTT_CMD_CONFIG_UPDATE;
+    } else if (strcmp(cmd_str, "ota_update") == 0) {
+        cmd->cmd_type = MQTT_CMD_OTA_UPDATE;
+    } else if (strcmp(cmd_str, "reboot") == 0 || strcmp(cmd_str, "restart") == 0) {
+        cmd->cmd_type = MQTT_CMD_REBOOT;
+    } else if (strcmp(cmd_str, "caps_report") == 0) {
+        cmd->cmd_type = MQTT_CMD_CAPS_REPORT;
     } else {
-        LOG_SVC_ERROR("Unknown command: %s", cmd_str);
-        cJSON_Delete(json);
-        return AICAM_ERROR_INVALID_PARAM;
+        cmd->cmd_type = MQTT_CMD_UNKNOWN;
     }
     
     // Extract request_id (optional)
@@ -3964,6 +4381,38 @@ aicam_result_t mqtt_service_parse_control_cmd(const char *json_message, size_t j
     if (request_id_item && cJSON_IsString(request_id_item)) {
         strncpy(cmd->request_id, request_id_item->valuestring, sizeof(cmd->request_id) - 1);
         cmd->request_id[sizeof(cmd->request_id) - 1] = '\0';
+    }
+
+    // Extract optional reply_to topic override
+    cJSON *reply_item = cJSON_GetObjectItem(json, "reply_to");
+    if (reply_item && cJSON_IsString(reply_item) && reply_item->valuestring[0]) {
+        strncpy(cmd->reply_to, reply_item->valuestring, sizeof(cmd->reply_to) - 1);
+        cmd->reply_to[sizeof(cmd->reply_to) - 1] = '\0';
+    }
+
+    // Extract optional expiry: expires_at takes precedence over issued_at + ttl_s
+    cJSON *exp_item = cJSON_GetObjectItem(json, "expires_at");
+    if (exp_item && cJSON_IsNumber(exp_item) && exp_item->valuedouble > 0) {
+        cmd->expires_at = (int64_t)exp_item->valuedouble;
+    } else {
+        cJSON *ttl_item = cJSON_GetObjectItem(json, "ttl_s");
+        cJSON *iss_item = cJSON_GetObjectItem(json, "issued_at");
+        if (ttl_item && cJSON_IsNumber(ttl_item) && ttl_item->valuedouble > 0 &&
+            iss_item && cJSON_IsNumber(iss_item) && iss_item->valuedouble > 0) {
+            cmd->expires_at = (int64_t)iss_item->valuedouble + (int64_t)ttl_item->valuedouble;
+        }
+    }
+
+    // Extract optional retained hint (covers MQTT 3.1.1 §3.3.1.3 live delivery where
+    // the broker strips header RETAIN=1 to 0 for already-subscribed clients).
+    cJSON *retained_item = cJSON_GetObjectItem(json, "retained");
+    if (retained_item && cJSON_IsBool(retained_item) && cJSON_IsTrue(retained_item)) {
+        cmd->from_retain = AICAM_TRUE;
+    }
+
+    if (cmd->cmd_type == MQTT_CMD_UNKNOWN) {
+        cJSON_Delete(json);
+        return AICAM_OK;
     }
     
     // Extract command-specific parameters
@@ -4003,10 +4452,171 @@ aicam_result_t mqtt_service_parse_control_cmd(const char *json_message, size_t j
                 }
                 break;
             }
+
+            case MQTT_CMD_CONFIG_REPORT: {
+                cJSON *sec_item = cJSON_GetObjectItem(params_item, "sections");
+                if (sec_item && cJSON_IsArray(sec_item)) {
+                    size_t pos = 0;
+                    cJSON *it = NULL;
+                    cJSON_ArrayForEach(it, sec_item) {
+                        if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
+                            size_t n = strlen(it->valuestring);
+                            if (pos + n + (pos > 0 ? 1 : 0) < sizeof(cmd->params.config_report.sections_csv)) {
+                                if (pos > 0) {
+                                    cmd->params.config_report.sections_csv[pos++] = ',';
+                                }
+                                memcpy(cmd->params.config_report.sections_csv + pos, it->valuestring, n);
+                                pos += n;
+                                cmd->params.config_report.sections_csv[pos] = '\0';
+                            }
+                        }
+                    }
+                } else if (sec_item && cJSON_IsString(sec_item) && sec_item->valuestring) {
+                    strncpy(cmd->params.config_report.sections_csv, sec_item->valuestring,
+                            sizeof(cmd->params.config_report.sections_csv) - 1);
+                }
+                break;
+            }
+
+            case MQTT_CMD_CONFIG_UPDATE: {
+                cJSON *config_item = cJSON_GetObjectItem(params_item, "config");
+                if (config_item && (cJSON_IsObject(config_item) || cJSON_IsString(config_item))) {
+                    char *printed = NULL;
+                    if (cJSON_IsString(config_item) && config_item->valuestring) {
+                        size_t n = strlen(config_item->valuestring);
+                        printed = (char *)buffer_calloc(1, n + 1);
+                        if (printed) {
+                            memcpy(printed, config_item->valuestring, n);
+                        }
+                    } else {
+                        printed = cJSON_PrintUnformatted(config_item);
+                    }
+                    if (printed) {
+                        cmd->params.config_update.config_json = printed;
+                        cmd->params.config_update.config_json_len = strlen(printed);
+                    }
+                }
+                break;
+            }
+
+            case MQTT_CMD_OTA_UPDATE: {
+                cJSON *url_item = cJSON_GetObjectItem(params_item, "url");
+                if (url_item && cJSON_IsString(url_item) && url_item->valuestring) {
+                    strncpy(cmd->params.ota_update.url, url_item->valuestring,
+                            sizeof(cmd->params.ota_update.url) - 1);
+                }
+                cJSON *type_item = cJSON_GetObjectItem(params_item, "firmware_type");
+                if (type_item && cJSON_IsString(type_item) && type_item->valuestring) {
+                    strncpy(cmd->params.ota_update.firmware_type, type_item->valuestring,
+                            sizeof(cmd->params.ota_update.firmware_type) - 1);
+                }
+                cJSON *ota_ver = cJSON_GetObjectItem(params_item, "version");
+                if (ota_ver && cJSON_IsString(ota_ver) && ota_ver->valuestring) {
+                    strncpy(cmd->params.ota_update.version, ota_ver->valuestring,
+                            sizeof(cmd->params.ota_update.version) - 1);
+                }
+                break;
+            }
+
+            case MQTT_CMD_REBOOT: {
+                cJSON *delay_item = cJSON_GetObjectItem(params_item, "delay_seconds");
+                if (delay_item && cJSON_IsNumber(delay_item)) {
+                    double d = cJSON_GetNumberValue(delay_item);
+                    if (d < 0) d = 0;
+                    if (d > 60) d = 60;
+                    cmd->params.reboot.delay_seconds = (uint32_t)d;
+                }
+                break;
+            }
             
             default:
                 // No parameters needed
                 break;
+        }
+    }
+
+    /* config_update/config_set: allow top-level config even when params object is omitted. */
+    if (cmd->cmd_type == MQTT_CMD_CONFIG_UPDATE && !cmd->params.config_update.config_json) {
+        cJSON *config_item = cJSON_GetObjectItem(json, "config");
+        if (config_item && (cJSON_IsObject(config_item) || cJSON_IsString(config_item))) {
+            char *printed = NULL;
+            if (cJSON_IsString(config_item) && config_item->valuestring) {
+                size_t n = strlen(config_item->valuestring);
+                printed = (char *)buffer_calloc(1, n + 1);
+                if (printed) {
+                    memcpy(printed, config_item->valuestring, n);
+                }
+            } else {
+                printed = cJSON_PrintUnformatted(config_item);
+            }
+            if (printed) {
+                cmd->params.config_update.config_json = printed;
+                cmd->params.config_update.config_json_len = strlen(printed);
+            }
+        }
+    }
+
+    /* config_get/config_report: allow top-level sections array/string. */
+    if (cmd->cmd_type == MQTT_CMD_CONFIG_REPORT && !cmd->params.config_report.sections_csv[0]) {
+        cJSON *sec_item = cJSON_GetObjectItem(json, "sections");
+        if (sec_item && cJSON_IsArray(sec_item)) {
+            size_t pos = 0;
+            cJSON *it = NULL;
+            cJSON_ArrayForEach(it, sec_item) {
+                if (cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
+                    size_t n = strlen(it->valuestring);
+                    if (pos + n + (pos > 0 ? 1 : 0) < sizeof(cmd->params.config_report.sections_csv)) {
+                        if (pos > 0) {
+                            cmd->params.config_report.sections_csv[pos++] = ',';
+                        }
+                        memcpy(cmd->params.config_report.sections_csv + pos, it->valuestring, n);
+                        pos += n;
+                        cmd->params.config_report.sections_csv[pos] = '\0';
+                    }
+                }
+            }
+        } else if (sec_item && cJSON_IsString(sec_item) && sec_item->valuestring) {
+            strncpy(cmd->params.config_report.sections_csv, sec_item->valuestring,
+                    sizeof(cmd->params.config_report.sections_csv) - 1);
+        }
+    }
+
+    /* ota_update: allow top-level url / firmware_type / version. params wins when both present. */
+    if (cmd->cmd_type == MQTT_CMD_OTA_UPDATE) {
+        if (!cmd->params.ota_update.url[0]) {
+            cJSON *url_item = cJSON_GetObjectItem(json, "url");
+            if (url_item && cJSON_IsString(url_item) && url_item->valuestring) {
+                strncpy(cmd->params.ota_update.url, url_item->valuestring,
+                        sizeof(cmd->params.ota_update.url) - 1);
+            }
+        }
+        if (!cmd->params.ota_update.firmware_type[0]) {
+            cJSON *type_item = cJSON_GetObjectItem(json, "firmware_type");
+            if (type_item && cJSON_IsString(type_item) && type_item->valuestring) {
+                strncpy(cmd->params.ota_update.firmware_type, type_item->valuestring,
+                        sizeof(cmd->params.ota_update.firmware_type) - 1);
+            } else {
+                strncpy(cmd->params.ota_update.firmware_type, "app",
+                        sizeof(cmd->params.ota_update.firmware_type) - 1);
+            }
+        }
+        if (!cmd->params.ota_update.version[0]) {
+            cJSON *ota_ver = cJSON_GetObjectItem(json, "version");
+            if (ota_ver && cJSON_IsString(ota_ver) && ota_ver->valuestring) {
+                strncpy(cmd->params.ota_update.version, ota_ver->valuestring,
+                        sizeof(cmd->params.ota_update.version) - 1);
+            }
+        }
+    }
+    
+    /* reboot: also accept top-level delay_seconds if params omitted. */
+    if (cmd->cmd_type == MQTT_CMD_REBOOT && cmd->params.reboot.delay_seconds == 0) {
+        cJSON *delay_item = cJSON_GetObjectItem(json, "delay_seconds");
+        if (delay_item && cJSON_IsNumber(delay_item)) {
+            double d = cJSON_GetNumberValue(delay_item);
+            if (d < 0) d = 0;
+            if (d > 60) d = 60;
+            cmd->params.reboot.delay_seconds = (uint32_t)d;
         }
     }
     
@@ -4028,6 +4638,17 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
     // Execute command
     switch (cmd->cmd_type) {
         case MQTT_CMD_CAPTURE: {
+            /* LP fast-wake (RTC/PIR/short-press) already captured and shut the
+             * camera down before the remote_cmd listen window; reject here. */
+            power_mode_t power = system_service_get_current_power_mode();
+            wakeup_source_type_t wake = system_service_get_wakeup_source_type();
+            if (power == POWER_MODE_LOW_POWER &&
+                system_service_requires_time_optimized_mode(wake)) {
+                LOG_SVC_WARN("Capture command rejected: LP fast-wake path (camera closed)");
+                result = AICAM_ERROR_INVALID_STATE;
+                break;
+            }
+
             LOG_SVC_INFO("Executing capture command: enable_ai=%d, chunk_size=%u, store_to_sd=%d",
                         cmd->params.capture.enable_ai,
                         cmd->params.capture.chunk_size,
@@ -4037,7 +4658,8 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
                 cmd->params.capture.enable_ai,
                 cmd->params.capture.chunk_size,
                 cmd->params.capture.store_to_sd,
-                AICAM_CAPTURE_TRIGGER_REMOTE
+                AICAM_CAPTURE_TRIGGER_REMOTE,
+                NULL
             );
             
             if (result != AICAM_OK) {
@@ -4048,6 +4670,12 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
         
         case MQTT_CMD_SLEEP: {
             LOG_SVC_INFO("Executing sleep command: duration=%u seconds", cmd->params.sleep.duration_sec);
+
+            if (system_service_get_current_power_mode() != POWER_MODE_LOW_POWER) {
+                LOG_SVC_WARN("Sleep command rejected: device is not in low-power mode");
+                result = AICAM_ERROR_INVALID_STATE;
+                break;
+            }
 
             // Use request_sleep to trigger async sleep via main loop
             // This avoids deadlock when mqtt_service_stop() is called from MQTT callback
@@ -4070,6 +4698,15 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
             }
             break;
         }
+
+        case MQTT_CMD_CONFIG_REPORT:
+        case MQTT_CMD_CONFIG_UPDATE:
+        case MQTT_CMD_OTA_UPDATE:
+        case MQTT_CMD_REBOOT:
+        case MQTT_CMD_CAPS_REPORT:
+            /* Handled asynchronously by remote_cmd_submit in handle_message. */
+            result = AICAM_OK;
+            break;
         
         default:
             LOG_SVC_ERROR("Unknown command type: %d", cmd->cmd_type);
@@ -4080,49 +4717,82 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
 }
 
 /**
- * @brief Send MQTT control command response
+ * @brief Send MQTT control command response (CT-Remote/1 envelope)
  */
-static aicam_result_t mqtt_control_cmd_send_response(const mqtt_control_cmd_t *cmd, aicam_result_t result, const char *response_topic)
+static aicam_result_t mqtt_control_cmd_send_response_ex(const mqtt_control_cmd_t *cmd,
+                                                        aicam_result_t result,
+                                                        int http_code,
+                                                        const char *custom_phase,
+                                                        const char *custom_msg,
+                                                        const char *response_topic)
 {
     if (!cmd || !response_topic) {
         return AICAM_ERROR_INVALID_PARAM;
     }
     
-    // Create response JSON
     cJSON *response_json = cJSON_CreateObject();
     if (!response_json) {
         return AICAM_ERROR_NO_MEMORY;
     }
     
-    // Add command type
-    const char *cmd_str = "unknown";
-    switch (cmd->cmd_type) {
-        case MQTT_CMD_CAPTURE: cmd_str = "capture"; break;
-        case MQTT_CMD_SLEEP: cmd_str = "sleep"; break;
-        case MQTT_CMD_TASK_COMPLETED: cmd_str = "task_completed"; break;
-        default: break;
+    const char *cmd_str = cmd->cmd_name[0] ? cmd->cmd_name : "unknown";
+    if (!cmd->cmd_name[0]) {
+        switch (cmd->cmd_type) {
+            case MQTT_CMD_CAPTURE: cmd_str = "capture"; break;
+            case MQTT_CMD_SLEEP: cmd_str = "sleep"; break;
+            case MQTT_CMD_TASK_COMPLETED: cmd_str = "task_completed"; break;
+            case MQTT_CMD_CONFIG_REPORT: cmd_str = "config_report"; break;
+            case MQTT_CMD_CONFIG_UPDATE: cmd_str = "config_update"; break;
+            case MQTT_CMD_OTA_UPDATE: cmd_str = "ota_update"; break;
+            case MQTT_CMD_REBOOT: cmd_str = "reboot"; break;
+            case MQTT_CMD_CAPS_REPORT: cmd_str = "caps_report"; break;
+            default: break;
+        }
     }
+    cJSON_AddNumberToObject(response_json, "ver", 1);
     cJSON_AddStringToObject(response_json, "cmd", cmd_str);
     
-    // Add request_id if present
     if (cmd->request_id[0] != '\0') {
         cJSON_AddStringToObject(response_json, "request_id", cmd->request_id);
     }
     
-    // Add result
-    aicam_bool_t is_success = (result == AICAM_OK);
+    aicam_bool_t is_success = (result == AICAM_OK && http_code == 200);
+    aicam_bool_t is_async_accept =
+        is_success &&
+        (cmd->cmd_type == MQTT_CMD_CONFIG_REPORT ||
+         cmd->cmd_type == MQTT_CMD_CONFIG_UPDATE ||
+         cmd->cmd_type == MQTT_CMD_OTA_UPDATE ||
+         cmd->cmd_type == MQTT_CMD_REBOOT ||
+         cmd->cmd_type == MQTT_CMD_CAPS_REPORT);
+
+    const char *phase = custom_phase;
+    if (!phase) {
+        if (!is_success) {
+            phase = "failed";
+        } else if (is_async_accept) {
+            phase = "accepted";
+        } else {
+            phase = "done";
+        }
+    }
+    cJSON_AddStringToObject(response_json, "phase", phase);
     cJSON_AddBoolToObject(response_json, "success", is_success ? 1 : 0);
-    cJSON_AddNumberToObject(response_json, "code", is_success ? 200 : 500);
+    cJSON_AddNumberToObject(response_json, "code", http_code);
     cJSON_AddNumberToObject(response_json, "result_code", result);
-    
-    // Add message
-    const char *message = is_success ? "Command executed successfully" : "Command execution failed";
+
+    const char *message = custom_msg;
+    if (!message) {
+        message = is_async_accept
+                      ? "Command accepted"
+                      : (is_success ? "Command executed successfully"
+                                    : "Command execution failed");
+    }
     cJSON_AddStringToObject(response_json, "message", message);
     
-    // Add timestamp
-    cJSON_AddNumberToObject(response_json, "timestamp", rtc_get_timeStamp());
+    double ts = (double)rtc_get_timeStamp();
+    cJSON_AddNumberToObject(response_json, "ts", ts);
+    cJSON_AddNumberToObject(response_json, "timestamp", ts);
     
-    // Convert to string
     char *response_str = cJSON_PrintUnformatted(response_json);
     cJSON_Delete(response_json);
     
@@ -4130,11 +4800,8 @@ static aicam_result_t mqtt_control_cmd_send_response(const mqtt_control_cmd_t *c
         return AICAM_ERROR_NO_MEMORY;
     }
     
-    // Publish response
     int publish_result = mqtt_service_publish_string(response_topic, response_str, 
                                                     g_mqtt_service.config.data_report_qos, 0);
-    
-    
     buffer_free(response_str);
     
     if (publish_result < 0) {
@@ -4144,6 +4811,27 @@ static aicam_result_t mqtt_control_cmd_send_response(const mqtt_control_cmd_t *c
     
     LOG_SVC_DEBUG("Control command response published to %s", response_topic);
     return AICAM_OK;
+}
+
+static aicam_result_t mqtt_control_cmd_send_response(const mqtt_control_cmd_t *cmd, aicam_result_t result, const char *response_topic)
+{
+    int code = 200;
+    const char *msg = NULL;
+    if (result != AICAM_OK) {
+        if (result == AICAM_ERROR_BUSY) {
+            code = 503;
+            msg = "Device busy";
+        } else if (result == AICAM_ERROR_INVALID_PARAM) {
+            code = 400;
+            msg = "Invalid parameter";
+        } else if (result == AICAM_ERROR_INVALID_STATE) {
+            code = 412;
+            msg = "Precondition failed or remote_cmd disabled";
+        } else {
+            code = 500;
+        }
+    }
+    return mqtt_control_cmd_send_response_ex(cmd, result, code, NULL, msg, response_topic);
 }
 
 /**
@@ -4166,7 +4854,7 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
         topic[sizeof(topic) - 1] = '\0';
     }
     
-    // Check if this is a control command topic (data_receive_topic or contains "down/control")
+    // Check if this is a control command topic (data_receive_topic or down/control or down/cmd)
     aicam_bool_t is_control_topic = AICAM_FALSE;
     if (strlen(g_mqtt_service.config.data_receive_topic) > 0) {
         if (strcmp(topic, g_mqtt_service.config.data_receive_topic) == 0 ||
@@ -4175,17 +4863,18 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
         }
     }
     
-    // Also check for default pattern "down/control" (control command pattern)
-    if (!is_control_topic && strstr(topic, "down/control") != NULL) {
+    if (!is_control_topic &&
+        (strstr(topic, "down/control") != NULL || strstr(topic, "down/cmd") != NULL)) {
         is_control_topic = AICAM_TRUE;
     }
-    
     
     if (!is_control_topic) {
         return; // Not a control command topic
     }
-    
-    LOG_SVC_INFO("Processing MQTT control command from topic: %s", topic);
+
+    aicam_bool_t from_retain = (event_data->retain != 0) ? AICAM_TRUE : AICAM_FALSE;
+    LOG_SVC_INFO("Processing MQTT control command from topic: %s (retain=%d)",
+                 topic, (int)from_retain);
     
     // Parse control command
     mqtt_control_cmd_t cmd;
@@ -4197,19 +4886,28 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
     
     if (result != AICAM_OK) {
         LOG_SVC_ERROR("Failed to parse control command: %d", result);
+        if (from_retain) {
+            remote_cmd_clear_retain_now();
+        }
         return;
     }
-    
-    // Execute command
-    result = mqtt_service_execute_control_cmd(&cmd);
-    
-    // Determine response topic
+    if (event_data->retain != 0) {
+        cmd.from_retain = AICAM_TRUE;
+    }
+    from_retain = cmd.from_retain;
+    if (from_retain && event_data->retain == 0) {
+        LOG_SVC_INFO("Control command '%s' marked retained via payload hint", cmd.cmd_name);
+    }
+
+    // Determine response topic (reply_to takes precedence over data_report_topic)
     char response_topic[256];
-    if (strlen(g_mqtt_service.config.data_report_topic) > 0) {
+    if (cmd.reply_to[0] != '\0') {
+        strncpy(response_topic, cmd.reply_to, sizeof(response_topic) - 1);
+        response_topic[sizeof(response_topic) - 1] = '\0';
+    } else if (strlen(g_mqtt_service.config.data_report_topic) > 0) {
         strncpy(response_topic, g_mqtt_service.config.data_report_topic, sizeof(response_topic) - 1);
         response_topic[sizeof(response_topic) - 1] = '\0';
     } else {
-        // Generate response topic from request topic (replace "down" with "up")
         strncpy(response_topic, topic, sizeof(response_topic) - 1);
         response_topic[sizeof(response_topic) - 1] = '\0';
         char *down_pos = strstr(response_topic, "down");
@@ -4217,13 +4915,151 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data)
             memcpy(down_pos, "up", 2);
         }
     }
-    
-    // Send response
+
+    /* CT-Remote/1 §4.1: unknown command -> reply 501 Not Supported */
+    if (cmd.cmd_type == MQTT_CMD_UNKNOWN) {
+        LOG_SVC_WARN("Unsupported remote command: %s", cmd.cmd_name);
+        if (from_retain) {
+            remote_cmd_clear_retain_now();
+        }
+        (void)mqtt_control_cmd_send_response_ex(&cmd, AICAM_ERROR_NOT_SUPPORTED, 501,
+                                                "failed", "Unsupported command", response_topic);
+        return;
+    }
+
+    /* CT-Remote/1 §4.1: TTL expiry check when RTC has valid wall-clock time (> 2023-11) */
+    if (cmd.expires_at > 0) {
+        int64_t now_ts = (int64_t)rtc_get_timeStamp();
+        if (now_ts > 1700000000LL && now_ts > cmd.expires_at) {
+            LOG_SVC_WARN("Command '%s' (rid=%s) expired (now=%lld > exp=%lld)",
+                         cmd.cmd_name, cmd.request_id, (long long)now_ts, (long long)cmd.expires_at);
+            if (cmd.cmd_type == MQTT_CMD_CONFIG_UPDATE && cmd.params.config_update.config_json) {
+                buffer_free(cmd.params.config_update.config_json);
+                cmd.params.config_update.config_json = NULL;
+            }
+            if (from_retain) {
+                remote_cmd_clear_retain_now();
+            }
+            (void)mqtt_control_cmd_send_response_ex(&cmd, AICAM_ERROR_TIMEOUT, 410,
+                                                    "failed", "Command expired", response_topic);
+            return;
+        }
+    }
+
+    /* CT-Remote/1 §4.5: idempotent request_id deduplication (read-only check;
+     * recorded only after command acceptance/execution so 503/412 retries work). */
+    if (cmd.request_id[0] != '\0' && remote_cmd_is_duplicate_request_id(cmd.request_id)) {
+        LOG_SVC_INFO("Duplicate request_id '%s' (%s) ignored", cmd.request_id, cmd.cmd_name);
+        if (cmd.cmd_type == MQTT_CMD_CONFIG_UPDATE && cmd.params.config_update.config_json) {
+            buffer_free(cmd.params.config_update.config_json);
+            cmd.params.config_update.config_json = NULL;
+        }
+        if (from_retain) {
+            remote_cmd_clear_retain_now();
+        }
+        return;
+    }
+
+    if (from_retain) {
+        remote_cmd_mark_retain_received();
+    }
+
+    if (cmd.cmd_type == MQTT_CMD_CAPTURE) {
+        /* Offload capture off ms_mqtt_client_task so chunked QoS>0 publishing
+         * and PUBACK waits never deadlock the MQTT RX loop. */
+        result = remote_cmd_submit_capture(&cmd, response_topic);
+        if (result == AICAM_OK) {
+            remote_cmd_record_request_id(cmd.request_id);
+        } else {
+            if (from_retain) {
+                remote_cmd_clear_retain_now();
+            }
+            mqtt_control_cmd_send_response(&cmd, result, response_topic);
+        }
+        return;
+    }
+
+    if (cmd.cmd_type == MQTT_CMD_CONFIG_REPORT ||
+        cmd.cmd_type == MQTT_CMD_CONFIG_UPDATE ||
+        cmd.cmd_type == MQTT_CMD_OTA_UPDATE ||
+        cmd.cmd_type == MQTT_CMD_REBOOT ||
+        cmd.cmd_type == MQTT_CMD_CAPS_REPORT) {
+        if (!cmd.reply_to[0]) {
+            strncpy(cmd.reply_to, response_topic, sizeof(cmd.reply_to) - 1);
+        }
+        result = remote_cmd_submit(&cmd);
+        if (result == AICAM_OK) {
+            remote_cmd_record_request_id(cmd.request_id);
+        } else if (cmd.cmd_type == MQTT_CMD_CONFIG_UPDATE &&
+                   cmd.params.config_update.config_json) {
+            buffer_free(cmd.params.config_update.config_json);
+            cmd.params.config_update.config_json = NULL;
+        }
+        if (result != AICAM_OK && from_retain) {
+            remote_cmd_clear_retain_now();
+        }
+        /* Immediate accept/reject; worker publishes phase progress separately. */
+        mqtt_control_cmd_send_response(&cmd, result, response_topic);
+        return;
+    }
+
+    if (cmd.cmd_type == MQTT_CMD_SLEEP &&
+        system_service_get_current_power_mode() != POWER_MODE_LOW_POWER) {
+        LOG_SVC_WARN("Sleep command rejected: device is not in low-power mode");
+        if (from_retain) {
+            remote_cmd_clear_retain_now();
+        }
+        (void)mqtt_control_cmd_send_response_ex(
+            &cmd, AICAM_ERROR_INVALID_STATE, 412,
+            "failed", "Sleep is only available in low-power mode", response_topic);
+        return;
+    }
+
+    if (cmd.cmd_type == MQTT_CMD_SLEEP ||
+        (cmd.cmd_type == MQTT_CMD_TASK_COMPLETED &&
+         system_service_get_current_power_mode() == POWER_MODE_LOW_POWER)) {
+        /* Guard against active async jobs / reboot / sleep-entry race: hold an
+         * inline job slot so remote_cmd_before_sleep() cannot cut power before
+         * retain-clear + 200 done finish publishing. */
+        if (!remote_cmd_try_begin_inline_sleep()) {
+            LOG_SVC_WARN("Sleep/task_completed rejected: remote_cmd busy or rebooting");
+            if (from_retain) {
+                remote_cmd_clear_retain_now();
+            }
+            (void)mqtt_control_cmd_send_response_ex(
+                &cmd, AICAM_ERROR_BUSY, 503,
+                "failed", "Device busy with active command or rebooting", response_topic);
+            return;
+        }
+        remote_cmd_record_request_id(cmd.request_id);
+        /* Clear broker retain BEFORE publishing terminal 200 done so cloud
+         * queue promotion cannot race our retain clear. */
+        if (from_retain) {
+            remote_cmd_clear_retain_now();
+        }
+        (void)mqtt_control_cmd_send_response(&cmd, AICAM_OK, response_topic);
+        (void)mqtt_service_execute_control_cmd(&cmd);
+        remote_cmd_end_inline_sleep();
+        remote_cmd_notify_sleep_release(AICAM_FALSE);
+        return;
+    }
+
+    // Execute command
+    result = mqtt_service_execute_control_cmd(&cmd);
+    if (result == AICAM_OK) {
+        remote_cmd_record_request_id(cmd.request_id);
+    }
+
+    // Clear retain BEFORE sending terminal response
+    if (from_retain) {
+        remote_cmd_clear_retain_now();
+    }
     mqtt_control_cmd_send_response(&cmd, result, response_topic);
 }
 
 /* ==================== CLI Command Registration ==================== */
 
+#if ENABLE_DEBUG_CLI
 debug_cmd_reg_t mqtt_cmd_table[] = {
     {"mq", "MQTT service management and testing.", mqtt_cmd},
 };
@@ -4232,6 +5068,9 @@ void mqtt_cmd_register(void)
 {
     debug_cmdline_register(mqtt_cmd_table, sizeof(mqtt_cmd_table) / sizeof(mqtt_cmd_table[0]));
 }
+#else
+void mqtt_cmd_register(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 
 /**
  * @brief MQTT connection task - monitors STA connection and triggers MQTT connect
@@ -4245,30 +5084,40 @@ static void mqtt_connect_task(void *argument)
     
     int retry_count = 5;
     while (g_mqtt_service.connect_task_running && g_mqtt_service.running && retry_count > 0) {
-        // Wait for STA to be ready (with timeout to allow periodic check)
-        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, osWaitForever);
+        // Pure event wait: wakes in 0ms on STA ready OR on mqtt_service_stop()
+        aicam_result_t result = service_wait_for_ready(
+            SERVICE_READY_STA | SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, osWaitForever);
+        if (!g_mqtt_service.connect_task_running || !g_mqtt_service.running) {
+            break;
+        }
         
-        if (result == AICAM_OK) {
+        if (result == AICAM_OK && service_is_ready(SERVICE_READY_STA, AICAM_TRUE)) {
             // STA is connected, check if MQTT should connect
             if (strcmp(g_mqtt_service.config.base_config.base.hostname, "mqtt.example.com") != 0) {
                 // Valid hostname configured
                 if (mqtt_service_is_connected() == AICAM_FALSE) {
+                    if (!mqtt_runtime_certs_ready(&g_mqtt_service.config.base_config)) {
+                        LOG_SVC_WARN("STA up but MQTT certs incomplete; not connecting (fix via web)");
+                        /* Do not burn the finite retry budget on a config gap. */
+                        (void)service_wait_event_quiet(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, 5000);
+                        continue;
+                    }
                     LOG_SVC_INFO("STA connected, attempting MQTT connection...");
-                    aicam_result_t result = mqtt_service_connect();
-                    if (result != AICAM_OK) {
-                        LOG_SVC_WARN("MQTT connection failed: %d, will retry when STA reconnects", result);
+                    aicam_result_t conn_res = mqtt_service_connect();
+                    if (conn_res != AICAM_OK) {
+                        LOG_SVC_WARN("MQTT connection failed: %d, will retry when STA reconnects", conn_res);
                     } else {
                         LOG_SVC_INFO("MQTT connection successful");
                     }
                 }
             }
             
-            // Wait longer when connected to avoid busy loop
-            osDelay(5000);
+            // Event-interruptible 5s wait: zero periodic wakeups, wakes in 0ms on stop
+            (void)service_wait_event_quiet(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, 5000);
             retry_count--;
         } else {
-            // STA not ready, wait a bit and check again
-            osDelay(500);
+            // Fallback only if service event group is unavailable
+            osDelay(100);
         }
     }
     

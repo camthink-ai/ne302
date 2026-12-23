@@ -100,11 +100,22 @@ aicam_bool_t ota_check_timeout(void);
 void ota_reset_upload_state(void);
 
 /**
- * @brief Check if OTA upload is in progress
- * @return AICAM_TRUE if OTA upload is in progress, AICAM_FALSE otherwise
+ * @brief Mark/clear an external flash OTA (MQTT remote_cmd) so Web upload
+ *        and bundle begin refuse concurrent erase/program.
  */
-aicam_bool_t ota_is_upload_in_progress(void);
+void ota_set_external_busy(aicam_bool_t busy);
 
+/**
+ * @brief Atomically claim external (MQTT) OTA if no Web/bundle/external OTA
+ *        is already in progress. Prefer this over check-then-set.
+ * @return AICAM_TRUE if claimed (caller owns g_ota_external_busy until clear)
+ */
+aicam_bool_t ota_try_claim_external_busy(void);
+
+/**
+ * @brief Check whether a Web multi-firmware bundle session is currently armed.
+ */
+aicam_bool_t ota_is_bundle_active(void);
 #ifdef __cplusplus
 }
 #endif

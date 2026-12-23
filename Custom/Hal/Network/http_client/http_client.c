@@ -17,6 +17,8 @@
 #define HTTP_PROTOCOL        "HTTP/1.1"
 #define CRLF                 "\r\n"
 #define HEADER_SEP           "\r\n\r\n"
+#define HTTP_HEADER_LINE_BUF_SIZE 2048
+#define HTTP_MAX_HEADER_LINE_LEN  32768
 
 #define HTTP_ERR_BASE         (-0x1000)
 #define HTTP_ERR_INVALID_ARG  (HTTP_ERR_BASE - 1)
@@ -62,6 +64,7 @@ struct http_client {
     int status_code;
     int64_t content_length;   /* -1 = chunked or unknown */
     int is_chunked;
+    char *location;           /* Location header value for 3xx redirects */
     char *recv_buf;           /* buffer for recv */
     int recv_buf_len;
     int recv_buf_off;         /* consumed offset in recv_buf (body start) */
@@ -162,51 +165,80 @@ static void free_connection_info(http_client_handle_t client)
     client->num_headers = 0;
 }
 
-/* Find end of line (\r\n or \n). Return length including terminator, or 0 if not found. */
-static int find_line_len(const char *buf, int len)
+static void free_response_headers(http_client_handle_t client)
 {
-    int i = 0;
-    while (i < len) {
-        if (buf[i] == '\n') return i + 1;
-        if (buf[i] == '\r' && i + 1 < len && buf[i + 1] == '\n') return i + 2;
-        i++;
+    if (client->location) {
+        hal_mem_free(client->location);
+        client->location = NULL;
     }
-    return 0;
 }
 
-/* Read until we have a complete line in recv_buf; may read more. Return line length or negative. */
+/* Stream one CRLF/LF-terminated line from recv_buf, refilling as needed.
+ * Copies up to line_max - 1 bytes into line_buf and safely discards any
+ * excess bytes on oversized header lines (e.g. multi-KB CSP headers) so
+ * recv_buf never overflows. */
 static int read_line(http_client_handle_t client, char *line_buf, int line_max, int *out_line_len)
 {
-    int r, line_len = 0;
+    int r;
+    int copied = 0;
+    int total = 0;
     uint32_t to = (client->timeout_ms > 0) ? (uint32_t)client->timeout_ms : (uint32_t)HTTP_CLIENT_DEFAULT_TIMEOUT_MS;
 
     *out_line_len = 0;
+    if (line_max <= 0) return HTTP_ERR_INVALID_ARG;
+    line_buf[0] = '\0';
+
     while (1) {
-        if (client->recv_buf_used > client->recv_buf_off) {
-            line_len = find_line_len(client->recv_buf + client->recv_buf_off, client->recv_buf_used - client->recv_buf_off);
-            if (line_len > 0) {
-                int copy = line_len;
-                if (copy > line_max - 1) copy = line_max - 1;
-                memcpy(line_buf, client->recv_buf + client->recv_buf_off, copy);
-                line_buf[copy] = '\0';
-                /* trim \r\n */
-                if (copy >= 2 && line_buf[copy - 2] == '\r') line_buf[copy - 2] = '\0';
-                else if (copy >= 1 && line_buf[copy - 1] == '\n') line_buf[copy - 1] = '\0';
-                *out_line_len = line_len;
-                client->recv_buf_off += line_len;
-                return 0;
+        if (client->recv_buf_off >= client->recv_buf_used) {
+            r = ms_network_recv(client->network, (uint8_t *)client->recv_buf,
+                                client->recv_buf_len, to);
+            if (r <= 0) return (r < 0) ? HTTP_ERR_RECV : HTTP_ERR_PARSE;
+            client->recv_buf_off = 0;
+            client->recv_buf_used = r;
+        }
+
+        int avail = client->recv_buf_used - client->recv_buf_off;
+        const char *p = client->recv_buf + client->recv_buf_off;
+        int nl_pos = -1;
+        for (int i = 0; i < avail; i++) {
+            if (p[i] == '\n') {
+                nl_pos = i;
+                break;
             }
         }
-        if (client->recv_buf_off > 0) {
-            memmove(client->recv_buf, client->recv_buf + client->recv_buf_off, client->recv_buf_used - client->recv_buf_off);
-            client->recv_buf_used -= client->recv_buf_off;
-            client->recv_buf_off = 0;
+
+        if (nl_pos >= 0) {
+            int copy = nl_pos;
+            int room = (line_max - 1) - copied;
+            if (copy > room) copy = room;
+            if (copy > 0) {
+                memcpy(line_buf + copied, p, (size_t)copy);
+                copied += copy;
+            }
+            total += nl_pos + 1;
+            client->recv_buf_off += nl_pos + 1;
+
+            /* Strip trailing '\r' when the byte directly preceding '\n' was kept */
+            if (copied > 0 && total - 1 == copied && line_buf[copied - 1] == '\r') {
+                copied--;
+            }
+            line_buf[copied] = '\0';
+            *out_line_len = total;
+            return 0;
         }
-        if (client->recv_buf_used >= client->recv_buf_len) return HTTP_ERR_PARSE;
-        r = ms_network_recv(client->network, (uint8_t *)(client->recv_buf + client->recv_buf_used),
-                            client->recv_buf_len - client->recv_buf_used, to);
-        if (r <= 0) return (r < 0) ? HTTP_ERR_RECV : HTTP_ERR_PARSE;
-        client->recv_buf_used += r;
+
+        int copy = avail;
+        int room = (line_max - 1) - copied;
+        if (copy > room) copy = room;
+        if (copy > 0) {
+            memcpy(line_buf + copied, p, (size_t)copy);
+            copied += copy;
+        }
+        total += avail;
+        client->recv_buf_off = client->recv_buf_used;
+        if (total > HTTP_MAX_HEADER_LINE_LEN) {
+            return HTTP_ERR_PARSE;
+        }
     }
 }
 
@@ -222,17 +254,29 @@ static int parse_status_line(const char *line, int *code)
     return 0;
 }
 
-/* Parse "Content-Length: 123" or "Transfer-Encoding: chunked" (compare key only, before ':') */
+/* Parse Content-Length, Transfer-Encoding, and Location headers */
 static void parse_header_line(http_client_handle_t client, const char *line)
 {
     const char *colon = strchr(line, ':');
     if (colon == NULL) return;
-    if ((size_t)(colon - line) == 14 && strncasecmp(line, "Content-Length", 14) == 0 && colon[1] == ' ') {
-        client->content_length = (int64_t)atoll(colon + 2);
+    const char *v = colon + 1;
+    while (*v == ' ' || *v == '\t') v++;
+
+    if ((size_t)(colon - line) == 14 && strncasecmp(line, "Content-Length", 14) == 0) {
+        client->content_length = (int64_t)atoll(v);
     } else if ((size_t)(colon - line) == 17 && strncasecmp(line, "Transfer-Encoding", 17) == 0) {
-        const char *v = colon + 1;
-        while (*v == ' ') v++;
         if (strncasecmp(v, "chunked", 7) == 0) client->is_chunked = 1;
+    } else if ((size_t)(colon - line) == 8 && strncasecmp(line, "Location", 8) == 0) {
+        size_t vlen = strlen(v);
+        while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
+        if (vlen > 0) {
+            free_response_headers(client);
+            client->location = (char *)hal_mem_alloc(vlen + 1, MEM_LARGE);
+            if (client->location) {
+                memcpy(client->location, v, vlen);
+                client->location[vlen] = '\0';
+            }
+        }
     }
 }
 
@@ -366,8 +410,8 @@ static int build_request(http_client_handle_t client, char *buf, int buf_size)
         n += snprintf(buf + n, buf_size - n, "Content-Length: %d" CRLF, content_len);
         n += snprintf(buf + n, buf_size - n, "Content-Type: %s" CRLF,
                       client->content_type ? client->content_type : "application/octet-stream");
-        n += snprintf(buf + n, buf_size - n, "Connection: close" CRLF);  /* ask server to close after response, avoid RST/errno 128 */
     }
+    n += snprintf(buf + n, buf_size - n, "Connection: close" CRLF);  /* ask server to close after response */
     for (int i = 0; i < client->num_headers; i++)
         n += snprintf(buf + n, buf_size - n, "%s: %s" CRLF, client->headers[i].key, client->headers[i].value);
     n += snprintf(buf + n, buf_size - n, CRLF);
@@ -378,8 +422,8 @@ static int build_request(http_client_handle_t client, char *buf, int buf_size)
 int http_client_perform(http_client_handle_t client)
 {
     char *req_buf = NULL;
+    char *line = NULL;
     int req_len, r, line_len;
-    char line[512];
     uint32_t to_ms;
     const network_tls_config_t *tls = NULL;
 
@@ -387,6 +431,7 @@ int http_client_perform(http_client_handle_t client)
         return HTTP_ERR_INVALID_ARG;
 
     http_client_close(client);
+    free_response_headers(client);
     client->status_code = 0;
     client->content_length = -1;
     client->is_chunked = 0;
@@ -460,15 +505,25 @@ int http_client_perform(http_client_handle_t client)
         LOG_DRV_DEBUG("HTTP client: body sent %d bytes", client->post_len);
     }
 
+    line = (char *)hal_mem_alloc_large(HTTP_HEADER_LINE_BUF_SIZE);
+    if (line == NULL) {
+        ms_network_close(client->network);
+        ms_network_deinit(client->network);
+        client->network = NULL;
+        return HTTP_ERR_NO_MEM;
+    }
+
     /* Read status line */
-    r = read_line(client, line, sizeof(line), &line_len);
+    r = read_line(client, line, HTTP_HEADER_LINE_BUF_SIZE, &line_len);
     if (r != 0) {
+        hal_mem_free(line);
         ms_network_close(client->network);
         ms_network_deinit(client->network);
         client->network = NULL;
         return (r == HTTP_ERR_RECV) ? HTTP_ERR_RECV : HTTP_ERR_PARSE;
     }
     if (parse_status_line(line, &client->status_code) != 0) {
+        hal_mem_free(line);
         ms_network_close(client->network);
         ms_network_deinit(client->network);
         client->network = NULL;
@@ -477,17 +532,18 @@ int http_client_perform(http_client_handle_t client)
 
     /* Read headers until empty line */
     while (1) {
-        r = read_line(client, line, sizeof(line), &line_len);
+        r = read_line(client, line, HTTP_HEADER_LINE_BUF_SIZE, &line_len);
         if (r != 0) {
+            hal_mem_free(line);
             ms_network_close(client->network);
             ms_network_deinit(client->network);
             client->network = NULL;
             return (r == HTTP_ERR_RECV) ? HTTP_ERR_RECV : HTTP_ERR_PARSE;
         }
-        if (line_len == 2 && line[0] == '\r' && line[1] == '\n') break; /* \r\n */
         if (line[0] == '\0') break;
         parse_header_line(client, line);
     }
+    hal_mem_free(line);
 
     /* recv_buf_off now points to start of body in recv_buf; recv_buf_used - recv_buf_off = body bytes already in buffer */
     return 0;
@@ -506,6 +562,11 @@ int64_t http_client_get_content_length(http_client_handle_t client)
 bool http_client_is_chunked(http_client_handle_t client)
 {
     return client ? (client->is_chunked != 0) : false;
+}
+
+const char *http_client_get_location(http_client_handle_t client)
+{
+    return client ? client->location : NULL;
 }
 
 /* Read next chunk size line (chunked). On return chunk_remaining is set. */
@@ -610,6 +671,7 @@ void http_client_cleanup(http_client_handle_t client)
 {
     if (client == NULL) return;
     http_client_close(client);
+    free_response_headers(client);
     free_connection_info(client);
     if (client->recv_buf) {
         hal_mem_free(client->recv_buf);

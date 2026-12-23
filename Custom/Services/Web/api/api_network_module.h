@@ -30,6 +30,11 @@ aicam_result_t web_api_register_network_module(void);
 aicam_result_t network_status_handler(http_handler_context_t *ctx);
 
 /**
+ * @brief Cancel background auto-reconnect for a communication type
+ */
+aicam_result_t network_reconnect_cancel_handler(http_handler_context_t *ctx);
+
+/**
  * @brief WiFi STA (Client) status handler
  * @param ctx HTTP request context
  * @return Operation result
@@ -86,7 +91,7 @@ aicam_result_t network_delete_known_handler(http_handler_context_t *ctx);
 aicam_result_t network_wifi_region_get_handler(http_handler_context_t *ctx);
 aicam_result_t network_wifi_region_set_handler(http_handler_context_t *ctx);
 
-#if NETIF_WIFI_HALOW_IS_ENABLE
+#if !defined(NETIF_WIFI_HALOW_IS_ENABLE) || NETIF_WIFI_HALOW_IS_ENABLE
 aicam_result_t network_halow_sta_handler(http_handler_context_t *ctx);
 aicam_result_t network_halow_info_handler(http_handler_context_t *ctx);
 aicam_result_t network_halow_region_get_handler(http_handler_context_t *ctx);

@@ -308,7 +308,9 @@ __attribute_cold__ __attribute_noinline__ static mbedtls_ctr_drbg_context *ctr_d
 {
     uint32_t rng_probe;
     int seed_ret;
+#ifdef MBEDTLS_ERROR_C
     char errbuf[80];
+#endif
     unsigned prime;
 
 #if defined(MBEDTLS_THREADING_C) && defined(MBEDTLS_THREADING_ALT)
@@ -349,10 +351,16 @@ __attribute_cold__ __attribute_noinline__ static mbedtls_ctr_drbg_context *ctr_d
     seed_ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
                                      NULL, 0);
     if (seed_ret != 0) {
+#ifdef MBEDTLS_ERROR_C
         mbedtls_strerror(seed_ret, errbuf, sizeof(errbuf));
         wpa_printf(MSG_ERROR,
                    "Init of random number generator failed: -0x%04x (%s)",
                    (unsigned int)(-seed_ret), errbuf);
+#else
+        wpa_printf(MSG_ERROR,
+                   "Init of random number generator failed: -0x%04x",
+                   (unsigned int)(-seed_ret));
+#endif
         mbedtls_ctr_drbg_free(&ctr_drbg);
     } else {
         ctr_drbg_init_state = 1;

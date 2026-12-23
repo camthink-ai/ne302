@@ -1,5 +1,5 @@
 # =============================================================================
-# version.mk - NE302 Firmware Version Management
+# version.mk - NE301 Firmware Version Management
 # =============================================================================
 # Version Format: MAJOR.MINOR.PATCH.BUILD
 #   MAJOR: Incompatible architecture/protocol changes (manual update)
@@ -13,8 +13,9 @@
 #
 # BUILD number priority:
 #   1. Command line: VERSION_BUILD=xxx
-#   2. CI environment: CI_PIPELINE_IID, BUILD_NUMBER, GITHUB_RUN_NUMBER
-#   3. Git commit count (automatic)
+#   2. Git commit count since v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base tag
+#   3. CI environment: CI_PIPELINE_IID, BUILD_NUMBER, GITHUB_RUN_NUMBER
+#   4. Total git commit count (fallback)
 #
 # Reset BUILD count for new version:
 #   git tag v2.3.1-base   # Creates baseline, BUILD starts from 0
@@ -26,7 +27,7 @@
 # Keep MINOR/PATCH/BUILD here as the release line within that generation.
 VERSION_MAJOR  := 4
 VERSION_MINOR  := 3
-VERSION_PATCH  := 1
+VERSION_PATCH  := 3
 # Version suffix (optional, for alpha/beta/rc releases)
 # Examples: alpha, beta, rc1, dev
 # Leave empty for production releases
@@ -35,7 +36,7 @@ VERSION_SUFFIX :=
 # =============================================================================
 # Build number auto-generation
 # =============================================================================
-# Priority: Command line > CI environment > Git commit count
+# Priority: Command line > Git -base tag count > CI environment > Total git commits
 #
 # Auto-generation based on git commit count from a baseline tag/commit.
 # Each commit increments the build number, ensuring uniqueness.
@@ -43,21 +44,23 @@ VERSION_SUFFIX :=
 # To reset build count: create a tag "v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base"
 # =============================================================================
 
-# Check if VERSION_BUILD is provided via command line or CI
+# Check if VERSION_BUILD is provided via command line
 ifndef VERSION_BUILD
-  # Try CI environment variables first
-  ifdef CI_PIPELINE_IID
+  # Prefer git commit count since the version baseline tag so local and CI builds
+  # share the same BUILD number and reset cleanly on vMAJOR.MINOR.PATCH-base.
+  VERSION_BASE_TAG := v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base
+  GIT_BASE_BUILD_COUNT := $(strip $(shell git rev-list --count $(VERSION_BASE_TAG)..HEAD 2>/dev/null))
+  ifneq ($(GIT_BASE_BUILD_COUNT),)
+    VERSION_BUILD := $(GIT_BASE_BUILD_COUNT)
+  else ifdef CI_PIPELINE_IID
     VERSION_BUILD := $(CI_PIPELINE_IID)
   else ifdef BUILD_NUMBER
     VERSION_BUILD := $(BUILD_NUMBER)
   else ifdef GITHUB_RUN_NUMBER
     VERSION_BUILD := $(GITHUB_RUN_NUMBER)
   else
-    # Auto-generate from git commit count
-    # Count commits since the version baseline tag, or all commits if no tag exists
-    VERSION_BASE_TAG := v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base
-    GIT_BUILD_COUNT := $(shell git rev-list --count $(VERSION_BASE_TAG)..HEAD 2>/dev/null || git rev-list --count HEAD 2>/dev/null || echo 0)
-    VERSION_BUILD := $(GIT_BUILD_COUNT)
+    # Fallback: count all commits if no baseline tag exists
+    VERSION_BUILD := $(strip $(shell git rev-list --count HEAD 2>/dev/null || echo 0))
   endif
 endif
 
@@ -74,13 +77,13 @@ endif
 # =============================================================================
 # Set component-specific versions (leave empty to use main version)
 # Format: MAJOR.MINOR.PATCH.BUILD or empty
-FSBL_VERSION_OVERRIDE    := 1.0.3.1
+FSBL_VERSION_OVERRIDE    := 1.0.3.2
 APP_VERSION_OVERRIDE     := 
-WEB_VERSION_OVERRIDE     := 1.5.0.8
+WEB_VERSION_OVERRIDE     := 1.5.1.1
 # Model OTA: $(STEDGEAI_BIT).$(MODEL_VERSION_OVERRIDE) — BIT auto in stedgeai.mk (2.2->2, 3.0->3, 4.0->4)
 # APP major is also set to STEDGEAI_BIT in stedgeai.mk (aligned with MODEL prefix)
 MODEL_VERSION_OVERRIDE   := 0.0.0
-WAKECORE_VERSION_OVERRIDE := 0.2.7.5
+WAKECORE_VERSION_OVERRIDE := 0.2.7.7
 
 # Set component-specific version suffixes
 # - Leave undefined (commented or not set) to inherit main suffix
@@ -104,14 +107,14 @@ WAKECORE_VERSION := $(if $(WAKECORE_VERSION_OVERRIDE),$(WAKECORE_VERSION_OVERRID
 # user to upgrade when a mismatch is detected.
 #
 # NOTE: keep EXPECTED_FSBL_VERSION in sync with FSBL_VERSION_OVERRIDE above.
-EXPECTED_FSBL_VERSION := 1.0.3.1
+EXPECTED_FSBL_VERSION := 1.0.3.2
 
 # Expected WiFi (SiWG917) firmware version.  Must match the .rps bundled under
 # Custom/Common/Lib/SiliconLabs_SDK/firmware/ using the same encoding as the
 # OTA packer: Major.Minor.Patch.(Security*100 + Build)
 # e.g. SiWG917-B.2.15.5.0.0.2  ->  2.15.5.2
 #      SiWG917-B.2.14.5.2.0.7  ->  2.14.5.207
-EXPECTED_WIFI_VERSION := 2.17.5.42
+EXPECTED_WIFI_VERSION := 2.17.6.83
 
 # Determine effective suffix for each component
 # Logic: 
@@ -142,7 +145,7 @@ BUILD_TIME  := $(shell date +%H:%M:%S)
 .PHONY: version
 version:
 	@echo "================================================"
-	@echo "NE302 Version Information"
+	@echo "NE301 Version Information"
 	@echo "================================================"
 	@echo "Version:      $(VERSION)"
 	@echo "  MAJOR:      $(VERSION_MAJOR)"

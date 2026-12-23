@@ -61,23 +61,15 @@ typedef void (*mqtt_service_event_callback_t)(ms_mqtt_event_data_t *event_data, 
  * @brief MQTT service topic configuration
  */
 typedef struct {
-    char data_receive_topic[128];    // Data receive topic
+    char data_receive_topic[128];    // Data receive topic (also control command topic)
     char data_report_topic[128];     // Data report topic
-    char status_topic[128];          // Status topic
-    char command_topic[128];         // Command topic
+    char status_topic[128];          // Optional custom state/presence topic
     
     int data_receive_qos;            // Data receive QoS
     int data_report_qos;             // Data report QoS
     int status_qos;                  // Status QoS
-    int command_qos;                 // Command QoS
     
     aicam_bool_t auto_subscribe_receive; // Auto subscribe to receive topic
-    aicam_bool_t auto_subscribe_command; // Auto subscribe to command topic
-    
-    aicam_bool_t enable_status_report;   // Enable status reporting
-    int status_report_interval_ms;       // Status report interval
-    aicam_bool_t enable_heartbeat;       // Enable heartbeat
-    int heartbeat_interval_ms;           // Heartbeat interval
 
     uint8_t report_content;              // Report content mode (mqtt_report_content_t)
 
@@ -88,6 +80,21 @@ typedef struct {
     int telemetry_batch_ms;              // Longest a beat waits in a batch (0 = off)
     int telemetry_batch_bytes;           // Batch payload cap in bytes
 } mqtt_service_topic_config_t;
+
+/**
+ * @brief MQTT service hot-apply advanced configuration
+ */
+typedef struct {
+    aicam_bool_t remote_cmd_enable;      // Enable extended remote commands
+    uint32_t remote_cmd_listen_ms;       // Pre-sleep listen window (ms)
+    aicam_bool_t chunk_enable;           // Enable chunked MQTT image upload
+    uint32_t chunk_threshold;            // Image size threshold to trigger chunking (bytes)
+    uint32_t chunk_size;                 // Raw binary size of each chunk (bytes)
+} mqtt_service_advanced_config_t;
+
+aicam_result_t mqtt_service_get_advanced_config(mqtt_service_advanced_config_t *config);
+aicam_result_t mqtt_service_set_advanced_config(const mqtt_service_advanced_config_t *config);
+void mqtt_service_reload_advanced_config(void);
 
 /* ==================== MQTT Service Interface Functions ==================== */
 
@@ -122,6 +129,13 @@ aicam_result_t mqtt_service_stop(void);
  * @return aicam_result_t Operation result
  */
 aicam_result_t mqtt_service_restart(void);
+
+/**
+ * @brief Re-read the persistent MQTT config (NVS) into the runtime config
+ * @param restart Restart the client when the service is running
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t mqtt_service_reload_config(aicam_bool_t restart);
 
 /**
  * @brief Deinitialize MQTT service
@@ -518,10 +532,10 @@ int mqtt_service_publish_ai_result(const char *topic,
  * @param image_size Image data size in bytes
  * @param metadata Image metadata
  * @param ai_result AI inference result (can be NULL)
- * @param chunk_size Size of each chunk in bytes (recommended: 1024-4096)
- * @return int Number of chunks sent or error code
+ * @param chunk_size Size of each chunk in bytes
+ * @return int Message ID of the final chunk (>= 0 on success) or negative error code
  * 
- * @note First message contains metadata and AI result
+ * @note First message contains metadata, device_info, and AI result
  *       Following messages contain image chunks
  *       Each chunk has sequence number for reassembly
  */
@@ -531,6 +545,23 @@ int mqtt_service_publish_image_chunked(const char *topic,
                                        const mqtt_image_metadata_t *metadata,
                                        const mqtt_ai_result_t *ai_result,
                                        uint32_t chunk_size);
+
+/**
+ * @brief Upload image using single-shot or chunked mode according to configured chunk settings
+ * @param topic MQTT topic to publish to (NULL = use default data report topic)
+ * @param image_data Raw image data buffer
+ * @param image_size Image data size in bytes
+ * @param metadata Image metadata
+ * @param ai_result AI inference result (can be NULL)
+ * @param override_chunk_size Optional per-request chunk size override (0 = use configured chunk_size)
+ * @return int Message ID (>= 0 on success) or negative error code
+ */
+int mqtt_service_publish_image_auto(const char *topic,
+                                    const uint8_t *image_data,
+                                    uint32_t image_size,
+                                    const mqtt_image_metadata_t *metadata,
+                                    const mqtt_ai_result_t *ai_result,
+                                    uint32_t override_chunk_size);
 
 /**
  * @brief Helper: Initialize mqtt_ai_result_t structure
@@ -548,12 +579,26 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
                                            uint32_t inference_time_ms);
 
 /**
+ * @brief Release heap payloads owned by mqtt_ai_result_t.ai_result
+ * @details Pair with mqtt_service_init_ai_result (which deep-copies nn_result).
+ */
+void mqtt_service_release_ai_result(mqtt_ai_result_t *mqtt_result);
+
+/**
  * @brief Helper: Generate unique image ID based on timestamp
  * @param image_id Output buffer for image ID (min 64 bytes)
  * @param prefix Optional prefix for image ID
  * @return aicam_result_t Operation result
  */
 aicam_result_t mqtt_service_generate_image_id(char *image_id, const char *prefix);
+
+/**
+ * @brief Derive per-device presence/state topic (e.g. ne301/<id>/state or ct/<id>/state)
+ * @param out Output buffer
+ * @param out_len Buffer size
+ * @return aicam_result_t AICAM_OK if a valid topic was produced
+ */
+aicam_result_t mqtt_service_get_state_topic(char *out, size_t out_len);
 
 /**
  * @brief Update MQTT client ID and topic
@@ -569,6 +614,12 @@ typedef enum {
     MQTT_CMD_CAPTURE = 0,           ///< Capture image command
     MQTT_CMD_SLEEP,                 ///< Enter sleep mode command
     MQTT_CMD_TASK_COMPLETED,        ///< Mark task as completed
+    MQTT_CMD_CONFIG_REPORT,         ///< Export config via MQTT (config_report / config_get)
+    MQTT_CMD_CONFIG_UPDATE,         ///< Import config via MQTT (config_update / config_set)
+    MQTT_CMD_OTA_UPDATE,            ///< URL OTA via MQTT (remote_cmd)
+    MQTT_CMD_REBOOT,                ///< Reboot/restart device via MQTT (remote_cmd)
+    MQTT_CMD_CAPS_REPORT,           ///< Report device capabilities (CT-Remote/1)
+    MQTT_CMD_UNKNOWN,               ///< Unrecognized command (reply 501)
     MQTT_CMD_MAX
 } mqtt_control_cmd_type_t;
 
@@ -577,7 +628,12 @@ typedef enum {
  */
 typedef struct {
     mqtt_control_cmd_type_t cmd_type;  ///< Command type
+    uint8_t ver;                       ///< Protocol version (default 1)
+    char cmd_name[32];                 ///< Exact command name from request
     char request_id[64];               ///< Request ID for response matching
+    char reply_to[128];                ///< Optional per-request reply topic override
+    int64_t expires_at;                ///< Optional Unix epoch expiry (0 = no expiry)
+    aicam_bool_t from_retain;          ///< True when received with MQTT RETAIN==1
     union {
         struct {
             aicam_bool_t enable_ai;     ///< Enable AI inference
@@ -587,6 +643,21 @@ typedef struct {
         struct {
             uint32_t duration_sec;      ///< Sleep duration in seconds (0 = use timer config)
         } sleep;
+        struct {
+            char sections_csv[256];     ///< Optional comma-separated section filter
+        } config_report;
+        struct {
+            char *config_json;          ///< Heap JSON for params.config (ownership -> remote_cmd)
+            size_t config_json_len;
+        } config_update;
+        struct {
+            char url[1024];             ///< Firmware download URL
+            char firmware_type[16];     ///< app|web|fsbl|wifi|ai_1|ai_2
+            char version[32];           ///< Optional expected firmware version
+        } ota_update;
+        struct {
+            uint32_t delay_seconds;     ///< Optional reboot delay (0..60s)
+        } reboot;
     } params;
 } mqtt_control_cmd_t;
 
@@ -607,6 +678,11 @@ aicam_result_t mqtt_service_parse_control_cmd(const char *json_message, size_t j
 aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd);
 
 /* ==================== CLI Commands ==================== */
+
+/**
+ * @brief Return true if the current MQTT session was initialized with a Last Will (LWT).
+ */
+aicam_bool_t mqtt_service_is_lwt_armed(void);
 
 /**
  * @brief Register MQTT CLI commands

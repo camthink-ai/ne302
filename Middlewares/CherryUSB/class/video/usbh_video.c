@@ -325,7 +325,7 @@ void usbh_video_list_info(struct usbh_video *video_class)
     struct usb_endpoint_descriptor *ep_desc;
 
     USB_LOG_INFO("============= Video device information ===================\r\n");
-    USB_LOG_RAW("bcdVDC:%04x\r\n", video_class->bcdVDC);
+    USB_LOG_RAW("bcdVDC:%04x\r\n", (unsigned int)video_class->bcdVDC);
     USB_LOG_RAW("Num of altsettings:%u (%s mode)\r\n", video_class->num_of_intf_altsettings, video_class->num_of_intf_altsettings == 1 ? "bulk" : "iso");
 
     video_class->is_bulk = video_class->num_of_intf_altsettings == 1 ? true : false;
@@ -335,9 +335,9 @@ void usbh_video_list_info(struct usbh_video *video_class)
         USB_LOG_RAW("Ep=%02x Attr=%02u Mps=%d Interval=%02u Mult=%02u\r\n",
                     ep_desc->bEndpointAddress,
                     ep_desc->bmAttributes,
-                    USB_GET_MAXPACKETSIZE(ep_desc->wMaxPacketSize),
+                    (int)USB_GET_MAXPACKETSIZE(ep_desc->wMaxPacketSize),
                     ep_desc->bInterval,
-                    USB_GET_MULT(ep_desc->wMaxPacketSize));
+                    (unsigned int)USB_GET_MULT(ep_desc->wMaxPacketSize));
     } else {
         for (uint8_t i = 0; i < video_class->num_of_intf_altsettings; i++) {
             if (i == 0) {
@@ -350,9 +350,9 @@ void usbh_video_list_info(struct usbh_video *video_class)
                         i,
                         ep_desc->bEndpointAddress,
                         ep_desc->bmAttributes,
-                        USB_GET_MAXPACKETSIZE(ep_desc->wMaxPacketSize),
+                        (int)USB_GET_MAXPACKETSIZE(ep_desc->wMaxPacketSize),
                         ep_desc->bInterval,
-                        USB_GET_MULT(ep_desc->wMaxPacketSize));
+                        (unsigned int)USB_GET_MULT(ep_desc->wMaxPacketSize));
         }
     }
 
@@ -365,9 +365,9 @@ void usbh_video_list_info(struct usbh_video *video_class)
         for (uint8_t j = 0; j < video_class->format[i].num_of_frames; j++) {
             USB_LOG_RAW("      FrameIndex:%u\r\n", j + 1);
             USB_LOG_RAW("      wWidth: %d, wHeight: %d, fps: %d\r\n",
-                        video_class->format[i].frame[j].wWidth,
-                        video_class->format[i].frame[j].wHeight,
-                        (1000 / (video_class->format[i].frame[j].dwDefaultFrameInterval / 10000)));
+                        (int)video_class->format[i].frame[j].wWidth,
+                        (int)video_class->format[i].frame[j].wHeight,
+                        (int)(1000 / (video_class->format[i].frame[j].dwDefaultFrameInterval / 10000)));
         }
     }
 

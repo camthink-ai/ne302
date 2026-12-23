@@ -63,6 +63,17 @@ int usb_cherry_device_init(void);
  */
 int usb_cherry_device_set_rndis(int enable);
 
+/** @brief Validate a dotted-quad ip/netmask pair for the custom USB subnet
+ *         (parses, non-zero mask, ip has usable host bits). */
+int usb_cherry_device_ip_config_valid(const char *ip, const char *netmask);
+
+/**
+ * @brief Re-resolve the RNDIS netif addressing from usb_config and bounce
+ *        the USB device so the host re-enumerates and re-leases. No-op
+ *        when the device is not running (next boot picks it up).
+ */
+int usb_cherry_device_apply_ip_config(void);
+
 /** @brief Non-zero while the RNDIS function is in the active config. */
 int usb_cherry_device_rndis_is_active(void);
 
@@ -76,8 +87,14 @@ int usb_cherry_device_boot_start(void);
 
 int usb_cherry_device_deinit(void);
 int usb_cherry_device_is_inited(void);
+
+/** @brief Non-zero when ip_str equals the fixed IP leased to the USB PC
+ *         (request arrived over the RNDIS link; shared-subnet plan). */
+int usb_cherry_device_request_from_client(const char *ip_str);
 /** One-line runtime diagnostics (rx/tx counters, netif ip) for the CLI. */
 void usb_cherry_device_diag(char *buf, int buflen);
+/** Dump usbd+DWC2 when running and unconfigured (manual CLI; no seen gate). */
+void usb_cherry_device_stuck_dump(void);
 
 struct netif;
 /** netif_manager ctrl for the PC-facing "ud" netif (INFO/STATE/INIT/UNINIT). */

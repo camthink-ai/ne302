@@ -370,6 +370,24 @@ flash: $(foreach proj,fsbl app web model wifi,flash-$(proj)) erase-ota
 	@echo "========================================="
 
 ######################################
+# USB one-click download (no ST-LINK)
+######################################
+# Every N6 firmware in one STM32CubeProgrammer run, over USB, with the board started
+# with BOOT0 ON: the boot ROM loads the OpenBootloader, which programs all the
+# partitions of the layout built by Script/usb_flash.py (see there). The OTA info is reset
+# like `make flash` does, so the device starts on the slot just written.
+# The OpenBootloader images come from Script/usb_flash (this repository).
+# OBL_DIR: another directory holding them, e.g. the build/ of the OpenBootloader project
+# USB_FLASH_ARGS: extra arguments, e.g. --keep-ota-info --align
+.PHONY: usb-flash
+usb-flash: pkg
+	@python $(PKG_SCRIPT_DIR)/usb_flash.py --board-flash $(BOARD_FLASH_SIZE) $(USB_FLASH_ARGS)
+
+.PHONY: usb-flash-layout
+usb-flash-layout: pkg
+	@python $(PKG_SCRIPT_DIR)/usb_flash.py --board-flash $(BOARD_FLASH_SIZE) --layout-only $(USB_FLASH_ARGS)
+
+######################################
 # Generic Erase Template
 ######################################
 define erase_partition
@@ -466,6 +484,13 @@ rebuild-web: clean-web web
 rebuild-model: clean-model model
 
 ######################################
+# Host unit tests (needs only a host C compiler)
+######################################
+.PHONY: test-host
+test-host:
+	@CC=gcc Custom/Services/BleProv/host_tests/run.sh
+
+######################################
 # Info & Help
 ######################################
 .PHONY: info
@@ -516,7 +541,8 @@ help:
 	@echo "          STEDGEAI_VARIANT=2.2|3.0|4.0  (default: $(STEDGEAI_VARIANT))"
 	@echo "          make wakecore   # Build STM32U0 WakeCore"
 	@echo "Sign:     make sign[-fsbl|-app]"
-	@echo "Flash:    make flash[-fsbl|-app|-web|-model|-wakecore|-wifi]"
+	@echo "Flash:    make flash[-fsbl|-app|-web|-model|-wakecore|-wifi]   # via ST-LINK (SWD)"
+	@echo "          make usb-flash   # every N6 firmware over USB in one run (BOOT0 ON)"
 	@echo "Package:  make pkg[-fsbl|-app|-web|-model|-wifi]"
 	@echo "Pack HEX: make pack-hex  # Pack all firmware (Main, Main+WiFi, WakeCore) to HEX files"
 	@echo "          make pack-hex-wakecore  # Pack WakeCore to separate HEX file only"
@@ -525,6 +551,7 @@ help:
 	@echo "          make erase-chip           # Erase entire chip (WARNING!)"
 	@echo "Clean:    make clean[-fsbl|-app|-web|-model]"
 	@echo "Rebuild:  make rebuild[-fsbl|-app|-web|-model]"
+	@echo "Tests:    make test-host  # Host unit tests of the CT-Prov BLE server (needs only gcc)"
 	@echo ""
 	@echo "Examples:"
 	@echo "  make              # Build all"
@@ -546,6 +573,7 @@ help:
 	@echo "  make flash-wakecore   # Flash WakeCore to U0 (0x8000000)"
 	@echo "  make wifi-image       # Build WiFi flash image (flash_header_t + .rps)"
 	@echo "  make flash-wifi       # Flash WiFi firmware to 0x71A00000"
+	@echo "  make usb-flash        # USB one-click download of all N6 firmware (see Script/usb_flash.py)"
 	@echo "  make pkg-wifi         # Package WiFi firmware for WEB OTA (1KB header + flash image)"
 	@echo "  make erase-wifi       # Erase WiFi firmware partition (0x71A00000-0x71CFFFFF)"
 	@echo "  make erase-nvs    # Erase NVS partition"

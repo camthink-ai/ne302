@@ -7,7 +7,7 @@ BUILD_SUPPLICANT_WITH_DPP=y
 # WPA crypto (entropy_poll) built in Appli — see NE302_WPA_CRYPTO_IN_APP in mmx108.mk
 NE302_WPA_CRYPTO_IN_APP=y
 
-WPA_SUPPLICANT_ENABLE_STDOUT_DEBUG=1
+# WPA_SUPPLICANT_ENABLE_STDOUT_DEBUG=1
 BUILD_DEFINES += MMLOG_LEVEL_DEFAULT=MMLOG_LEVEL_ERR
 
 # Shared NE301 porting assets stay in the 2.10.4 tree (single source of truth):
@@ -34,7 +34,7 @@ OBJS += $(patsubst %.c, %.o, $(MMIOT_SRCS_C))
 
 CFLAGS += $(addprefix -D,$(BUILD_DEFINES))
 CFLAGS += $(addprefix -I,$(MMIOT_INCLUDES))
-CFLAGS += -g -Wall
+CFLAGS += -Os -fno-strict-aliasing -g -Wall
 
 #Used the SDK's MbedTLS
 CFLAGS += -I../MbedTLS/include

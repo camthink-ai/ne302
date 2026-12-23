@@ -27,14 +27,39 @@ BINARY_DIR = Binary
 # (Early ?=s mirror mmx108.mk's defaults so BUILD_DIR resolves before the include.)
 HALOW_SDK ?= mmx108_2_13_1
 HALOW_CHIP ?= mm8108
+
+# Honor C_DEFS_EXTRA="-DNETIF_WIFI_HALOW_IS_ENABLE=0|1" (used by CI) as well as
+# direct `make NETIF_WIFI_HALOW_IS_ENABLE=0` overrides without duplicate -D.
+ifneq ($(filter -DNETIF_WIFI_HALOW_IS_ENABLE=0,$(C_DEFS_EXTRA)),)
+  NETIF_WIFI_HALOW_IS_ENABLE := 0
+else ifneq ($(filter -DNETIF_WIFI_HALOW_IS_ENABLE=1,$(C_DEFS_EXTRA)),)
+  NETIF_WIFI_HALOW_IS_ENABLE := 1
+else
+  NETIF_WIFI_HALOW_IS_ENABLE ?= 1
+endif
+
+# Feature gates (override on command line when needed, e.g. ENABLE_TEST_MODULES=1)
+ENABLE_TEST_MODULES      ?= 0
+ENABLE_DEBUG_CLI         ?= 1
+ENABLE_THREADX_PROFILING ?= 1
+ENABLE_AI_DEBUG_API      ?= 0
+
+# -fno-branch-count-reg works around a GCC 13.3.1 Cortex-M55 (-Os) loop2_doloop
+# wrong-code bug where doloop replaces a loop-exit compare (e.g. cmp len, #1)
+# with subs/bne while reg:CC is still live into a post-loop branch (cse1),
+# causing cse2 to delete the post-loop check (manifested in lwip_standard_chksum
+# unconditionally adding an extra out-of-bounds byte on even-length packets).
+APP_OPT    ?= -Os -fno-strict-aliasing -fno-branch-count-reg -g
+APP_AS_OPT ?= -g
+
 BUILD_DIR = build
 
-HALOW_CONFIG_KEY := $(HALOW_SDK):$(HALOW_CHIP)
+HALOW_CONFIG_KEY := $(HALOW_SDK):$(HALOW_CHIP):$(NETIF_WIFI_HALOW_IS_ENABLE):$(ENABLE_TEST_MODULES):$(ENABLE_DEBUG_CLI):$(ENABLE_THREADX_PROFILING):$(ENABLE_AI_DEBUG_API)
 ifneq ($(shell cat $(BUILD_DIR)/.halow_config 2>/dev/null),$(HALOW_CONFIG_KEY))
 $(shell rm -rf $(BUILD_DIR) 2>/dev/null)
 $(shell mkdir -p $(BUILD_DIR) 2>/dev/null)
 $(shell echo '$(HALOW_CONFIG_KEY)' > $(BUILD_DIR)/.halow_config 2>/dev/null)
-$(info === HaLow config changed to $(HALOW_CONFIG_KEY): cleaned $(BUILD_DIR) ===)
+$(info === App build config changed to $(HALOW_CONFIG_KEY): cleaned $(BUILD_DIR) ===)
 endif
 
 ######################################
@@ -56,7 +81,10 @@ C_SOURCES += $(wildcard Core/Src/adc.c Core/Src/cacheaxi.c Core/Src/csi.c)
 C_SOURCES += $(wildcard Core/Src/dma2d.c Core/Src/gpdma.c Core/Src/gpio.c)
 C_SOURCES += $(wildcard Core/Src/hpdma.c Core/Src/i2c.c Core/Src/i2s.c Core/Src/icache.c)
 C_SOURCES += $(wildcard Core/Src/iwdg.c Core/Src/jpeg.c Core/Src/ramcfg.c)
-C_SOURCES += $(wildcard Core/Src/rng.c Core/Src/rtc.c Core/Src/sai.c)
+C_SOURCES += $(wildcard Core/Src/rng.c Core/Src/rtc.c)
+ifeq ($(NETIF_WIFI_HALOW_IS_ENABLE),0)
+C_SOURCES += $(wildcard Core/Src/sai.c)
+endif
 C_SOURCES += $(wildcard Core/Src/sdmmc.c Core/Src/spi.c Core/Src/tim.c)
 C_SOURCES += $(wildcard Core/Src/usart.c Core/Src/venc.c)
 C_SOURCES += $(wildcard Core/Src/wwdg.c Core/Src/secure_nsc.c)
@@ -71,9 +99,9 @@ C_SOURCES += ../Custom/Core/Data/buffer_mgr.c
 C_SOURCES += ../Custom/Core/Data/gauge_reading.c
 
 # Custom - Core/Example
-C_SOURCES += ../Custom/Core/Example/core_example.c
+ifeq ($(ENABLE_TEST_MODULES),1)
 C_SOURCES += ../Custom/Core/Example/driver_test.c
-C_SOURCES += ../Custom/Core/Example/tls_test.c
+endif
 
 # Custom - Core/Log
 C_SOURCES += ../Custom/Core/Log/cli_cmd.c
@@ -115,8 +143,9 @@ C_SOURCES += ../Custom/Services/Video/video_stream_hub.c
 C_SOURCES += ../Custom/Hal/ai_draw.c
 C_SOURCES += ../Custom/Hal/board_hw.c
 C_SOURCES += ../Custom/Hal/camera.c
-C_SOURCES += ../Custom/Hal/cat1.c
+ifeq ($(NETIF_WIFI_HALOW_IS_ENABLE),0)
 C_SOURCES += ../Custom/Hal/codec.c
+endif
 C_SOURCES += ../Custom/Hal/draw.c
 C_SOURCES += ../Custom/Hal/image_utils.c
 C_SOURCES += ../Custom/Hal/driver_core.c
@@ -135,23 +164,28 @@ C_SOURCES += ../Custom/Hal/sd_file.c
 C_SOURCES += ../Custom/Hal/si91x_ncp_host.c
 C_SOURCES += ../Custom/Hal/rs485_driver.c
 C_SOURCES += ../Custom/Hal/storage.c
+ifeq ($(ENABLE_THREADX_PROFILING),1)
 C_SOURCES += ../Custom/Hal/system_top.c
+endif
 C_SOURCES += ../Custom/Hal/u0_module.c
 C_SOURCES += ../Custom/Hal/usb/usb_glue_stm32n6.c
 C_SOURCES += ../Custom/Hal/usb/usb_cherry.c
 C_SOURCES += ../Custom/Hal/usb/usb_device_composite.c
-# Host UVC test module (~3 MB of PSRAM frame buffers): only fits the 64 MB
-# board. On 32 MB builds link the stub file instead (COMMON_DEFS comes from
-# the root Makefile, same condition as the LDSCRIPT choice below).
+# Host UVC test module (~3 MB of PSRAM frame buffers): only built when
+# ENABLE_TEST_MODULES=1, and only fits the 64 MB board. On 32 MB builds link
+# the stub file instead (COMMON_DEFS comes from the root Makefile).
+ifeq ($(ENABLE_TEST_MODULES),1)
 ifeq ($(filter -DBOARD_PSRAM_SIZE=64,$(COMMON_DEFS)),)
 C_SOURCES += ../Custom/Hal/usb/usbh_uvc_test_disabled.c
 else
 C_SOURCES += ../Custom/Hal/usb/usbh_uvc_test.c
 endif
+endif
 C_SOURCES += ../Custom/Hal/wdg.c
 C_SOURCES += ../Custom/Hal/wifi.c
 
 # Custom - Hal/SensorExt
+ifeq ($(NETIF_WIFI_HALOW_IS_ENABLE),0)
 C_SOURCES += ../Custom/Hal/SensorExt/i2c_driver/i2c_driver.c
 C_SOURCES += ../Custom/Hal/SensorExt/i2c_tool/i2c_tool.c
 C_SOURCES += ../Custom/Hal/SensorExt/tft_st7789v/tft_st7789vw.c
@@ -172,23 +206,31 @@ C_SOURCES += ../Custom/Hal/SensorExt/nau881x/nau881x.c
 C_SOURCES += ../Custom/Hal/SensorExt/nau881x/nau881x_dev.c
 C_SOURCES += ../Custom/Hal/SensorExt/nau881x/nau881x_cmd.c
 C_SOURCES += ../Custom/Hal/SensorExt/nau881x/nau881x_audio.c
+endif
 
 # Custom - Hal/Network
 C_SOURCES += ../Custom/Hal/Network/dhcpserver/dhcpserver.c
 C_SOURCES += ../Custom/Hal/Network/icmp_client/icmp_client.c
 C_SOURCES += ../Custom/Hal/Network/icmp_client/ping.c
+ifeq ($(ENABLE_DEBUG_CLI),1)
 C_SOURCES += ../Custom/Hal/Network/iperf_test/iperf_test.c
-C_SOURCES += ../Custom/Hal/Network/iperf_test/lwiperf.c
+endif
 C_SOURCES += ../Custom/Hal/Network/mqtt_client/mqtt_outbox.c
 C_SOURCES += ../Custom/Hal/Network/mqtt_client/ms_mqtt_client.c
+ifeq ($(ENABLE_TEST_MODULES),1)
 C_SOURCES += ../Custom/Hal/Network/mqtt_client/ms_mqtt_client_test.c
+endif
 C_SOURCES += ../Custom/Hal/Network/mqtt_client/si91x_mqtt_client.c
 C_SOURCES += ../Custom/Hal/Network/ms_network_port/ms_network.c
+ifeq ($(ENABLE_TEST_MODULES),1)
 C_SOURCES += ../Custom/Hal/Network/ms_network_port/ms_network_test.c
+endif
 C_SOURCES += ../Custom/Hal/Network/http_client/http_client.c
+ifeq ($(ENABLE_TEST_MODULES),1)
 C_SOURCES += ../Custom/Hal/Network/http_client/aws_sigv4.c
 C_SOURCES += ../Custom/Hal/Network/http_client/aws_capture.c
 C_SOURCES += ../Custom/Hal/Network/http_client/http_client_test.c
+endif
 C_SOURCES += ../Custom/Hal/Network/netif_manager/eg912u_gl_netif.c
 C_SOURCES += ../Custom/Hal/Network/netif_manager/usb_rndis_netif.c
 C_SOURCES += ../Custom/Hal/Network/netif_manager/netif_manager.c
@@ -198,7 +240,8 @@ C_SOURCES += ../Custom/Hal/Network/netif_manager/mm_halow_netif.c
 C_SOURCES += ../Custom/Hal/Network/netif_manager/w5500_netif.c
 C_SOURCES += ../Custom/Hal/Network/netif_manager/netif_init_manager.c
 C_SOURCES += ../Custom/Hal/Network/sl_rsi_ble/sl_rsi_ble.c
-C_SOURCES += ../Custom/Hal/Network/w5500/eth_tool.c
+C_SOURCES += ../Custom/Hal/Network/sl_rsi_ble/sl_rsi_ble_gatt.c
+C_SOURCES += ../Custom/Hal/Network/sl_rsi_ble/sl_rsi_ble_ctprov.c
 C_SOURCES += ../Custom/Hal/Network/w5500/w5500.c
 C_SOURCES += ../Custom/Hal/Network/ms_modem/ms_modem.c
 C_SOURCES += ../Custom/Hal/Network/ms_modem/ms_modem_at.c
@@ -216,7 +259,12 @@ C_SOURCES += ../Custom/Services/RTSP/rtsp_server.c
 C_SOURCES += ../Custom/Services/RTSP/rtsp_rtp.c
 C_SOURCES += ../Custom/Services/RTSP/rtsp_digest_auth.c
 C_SOURCES += ../Custom/Services/Webhook/webhook_service.c
+C_SOURCES += ../Custom/Services/BleProv/ble_prov_service.c
+C_SOURCES += ../Custom/Services/BleProv/ble_prov_config.c
+C_SOURCES += ../Custom/Services/BleProv/ct_prov_codec.c
+C_SOURCES += ../Custom/Services/BleProv/ct_prov_dispatch.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
+C_SOURCES += ../Custom/Services/RemoteCmd/remote_cmd.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video
 
@@ -258,7 +306,6 @@ C_SOURCES += ../Custom/Common/Utils/generic_math.c
 C_SOURCES += ../Custom/Common/Utils/rcc_ic_auto.c
 C_SOURCES += ../Custom/Common/Utils/fsbl_app_common.c
 C_SOURCES += ../Custom/Common/Utils/generic_utils.c
-C_SOURCES += ../Custom/Common/Utils/generic_ymodem.c
 
 # Custom - Common/Lib - Individual libraries
 C_SOURCES += ../Custom/Common/Lib/atc/atc.c
@@ -281,7 +328,9 @@ C_SOURCES += ../Custom/Common/Lib/ms_bridging/ms_bridging.c
 
 # Custom - Common/Lib/rtmpdump
 C_SOURCES += ../Custom/Hal/Network/rtmp_push_client/rtmp_publisher.c
+ifeq ($(ENABLE_TEST_MODULES),1)
 C_SOURCES += ../Custom/Hal/Network/rtmp_push_client/rtmp_push_test.c
+endif
 C_SOURCES += ../Custom/Common/Lib/rtmpdump/librtmp/rtmp.c
 C_SOURCES += ../Custom/Common/Lib/rtmpdump/librtmp/amf.c
 C_SOURCES += ../Custom/Common/Lib/rtmpdump/librtmp/log.c
@@ -322,7 +371,11 @@ C_SOURCES += ../Gcc/Src/fast_memcpy.c
 C_SOURCES += ../Gcc/Src/threadx_libc.c
 
 # Middlewares - AI Runtime (variant: STEDGEAI_VARIANT in stedgeai.mk)
+ifeq ($(ENABLE_AI_DEBUG_API),1)
 C_SOURCES += $(STEDGEAI_C_SOURCE_PATHS)
+else
+C_SOURCES += $(filter-out %/ll_aton_dbgtrc.c %/ll_aton_debug.c %/ll_aton_profiler.c,$(STEDGEAI_C_SOURCE_PATHS))
+endif
 
 # Middlewares - Camera
 C_SOURCES += ../Middlewares/ST/STM32_Camera_Middleware/cmw_camera.c
@@ -441,7 +494,9 @@ C_SOURCES += ../Middlewares/ST/threadx/common/src/tx_timer_thread_entry.c
 C_SOURCES += ../Middlewares/ST/threadx/ports/cortex_M55/gnu/src/tx_thread_secure_stack.c
 
 # ThreadX utilities
+ifeq ($(ENABLE_THREADX_PROFILING),1)
 C_SOURCES += ../Middlewares/ST/threadx/utility/execution_profile_kit/tx_execution_profile.c
+endif
 C_SOURCES += ../Middlewares/ST/threadx/utility/low_power/tx_low_power.c
 C_SOURCES += ../Middlewares/ST/threadx/utility/rtos_compatibility_layers/FreeRTOS/tx_freertos.c
 C_SOURCES += ../Middlewares/ST/cmsis_rtos_threadx/cmsis_os2.c
@@ -458,10 +513,11 @@ C_SOURCES += ../Middlewares/CherryUSB/port/dwc2/usb_hc_dwc2.c
 C_SOURCES += ../Middlewares/CherryUSB/port/dwc2/usb_dc_dwc2.c
 C_SOURCES += ../Middlewares/CherryUSB/class/hub/usbh_hub.c
 # Host classes (bulk-only; they only activate once a matching device enumerates).
-C_SOURCES += ../Middlewares/CherryUSB/class/cdc/usbh_cdc_ecm.c
 C_SOURCES += ../Middlewares/CherryUSB/class/wireless/usbh_rndis.c
 # Host UVC: needs the dwc2 host ISO support (NE302 patch #9, see PORTING.md).
+ifeq ($(ENABLE_TEST_MODULES),1)
 C_SOURCES += ../Middlewares/CherryUSB/class/video/usbh_video.c
+endif
 # Device classes (CDC-ACM / CDC-ECM / RNDIS / UVC): add together with their
 # descriptors once the device side is needed, e.g.:
 C_SOURCES += ../Middlewares/CherryUSB/class/cdc/usbd_cdc_acm.c
@@ -483,7 +539,6 @@ C_SOURCES += $(wildcard ../Middlewares/ST/stm32-vision-models-postprocessing/lib
 C_SOURCES += ../Middlewares/ST/VideoEncoder_EWL/ewl_impl.c
 C_SOURCES += $(wildcard ../Middlewares/Third_Party/VideoEncoder/source/common/*.c)
 C_SOURCES += $(wildcard ../Middlewares/Third_Party/VideoEncoder/source/h264/*.c)
-C_SOURCES += $(wildcard ../Middlewares/Third_Party/VideoEncoder/source/jpeg/*.c)
 
 # HAL drivers
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal.c
@@ -493,8 +548,6 @@ C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_dma2d.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_gpio.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_i2c.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_i2c_ex.c
-C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_ltdc.c
-C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_ltdc_ex.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_rif.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_ramcfg.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_cacheaxi.c
@@ -518,17 +571,16 @@ C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_icache.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_iwdg.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_jpeg.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_mce.c
-C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_mmc.c
-C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_mmc_ex.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_pka.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_rng.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_rtc.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_rtc_ex.c
+ifeq ($(NETIF_WIFI_HALOW_IS_ENABLE),0)
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_sai.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_sai_ex.c
+endif
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_sd.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_sd_ex.c
-C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_sdio.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_ll_sdmmc.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_spi.c
 C_SOURCES += ../Drivers/STM32N6xx_HAL_Driver/Src/stm32n6xx_hal_spi_ex.c
@@ -580,7 +632,12 @@ C_DEFS += -DXSPI_SKIP_XSPIM_CONFIG
 # C_DEFS += -DSTM32N6_DK_BOARD
 
 # Basic
-C_DEFS += -DDEBUG
+C_DEFS += -DENABLE_TEST_MODULES=$(ENABLE_TEST_MODULES)
+C_DEFS += -DENABLE_DEBUG_CLI=$(ENABLE_DEBUG_CLI)
+C_DEFS += -DENABLE_THREADX_PROFILING=$(ENABLE_THREADX_PROFILING)
+ifeq ($(filter -DNETIF_WIFI_HALOW_IS_ENABLE=%,$(C_DEFS_EXTRA)),)
+C_DEFS += -DNETIF_WIFI_HALOW_IS_ENABLE=$(NETIF_WIFI_HALOW_IS_ENABLE)
+endif
 C_DEFS += -DVECT_TAB_SRAM
 C_DEFS += -DUSE_HAL_DRIVER
 C_DEFS += -DUSE_FULL_LL_DRIVER
@@ -608,7 +665,9 @@ C_DEFS += -DENABLE_U0_MODULE=1
 # AI Runtime
 C_DEFS += -DAPP_HAS_PARALLEL_NETWORKS=1
 C_DEFS += -DMODEL_STEDGEAI_VERSION_SUPPORTED=\"$(MODEL_STEDGEAI_VERSION)\"
+ifeq ($(ENABLE_AI_DEBUG_API),1)
 C_DEFS += -DLL_ATON_DUMP_DEBUG_API
+endif
 C_DEFS += -DLL_ATON_PLATFORM=LL_ATON_PLAT_STM32N6
 C_DEFS += -DLL_ATON_OSAL=LL_ATON_OSAL_THREADX
 C_DEFS += -DLL_ATON_RT_MODE=LL_ATON_RT_ASYNC
@@ -624,10 +683,12 @@ C_DEFS += -DTX_INCLUDE_USER_DEFINE_FILE
 C_DEFS += -DTX_SINGLE_MODE_SECURE=1
 C_DEFS += -DTX_HAS_PARALLEL_NETWORKS=0
 C_DEFS += -DTX_MAX_PARALLEL_NETWORKS=1
+ifeq ($(ENABLE_THREADX_PROFILING),1)
 C_DEFS += -DTX_EXECUTION_PROFILE_ENABLE
 C_DEFS += -DTX_CORTEX_M_EPK
 C_DEFS += -DTX_THREAD_ENABLE_PERFORMANCE_INFO
 C_DEFS += -DTX_ENABLE_STACK_CHECKING
+endif
 
 # FileX
 C_DEFS += -DFX_ENABLE_EXFAT=1
@@ -644,6 +705,7 @@ C_DEFS += -DMBEDTLS_CMAC_C
 # Mongoose
 C_DEFS += -DMG_ARCH=MG_ARCH_CMSIS_RTOS2
 C_DEFS += -DMG_ENABLE_LWIP=1
+C_DEFS += -DMG_TLS=MG_TLS_NONE
 
 # RTMP Library - Enable LWIP and STM32N6 adapters
 C_DEFS += -DUSE_LWIP
@@ -656,7 +718,6 @@ C_DEFS += -DEWL_TIMEOUT=500UL
 # Assembly-specific Defines
 ######################################
 AS_DEFS =
-AS_DEFS += -DDEBUG
 AS_DEFS += -DVECT_TAB_SRAM
 AS_DEFS += -DTX_MAX_PARALLEL_NETWORKS=1
 AS_DEFS += -DLL_ATON_PLATFORM=LL_ATON_PLAT_STM32N6
@@ -669,7 +730,9 @@ AS_DEFS += -DTX_SINGLE_MODE_SECURE=1
 AS_DEFS += -DFEAT_THREADX
 AS_DEFS += -DTX_INCLUDE_USER_DEFINE_FILE
 AS_DEFS += -DTX_LOW_POWER
+ifeq ($(ENABLE_THREADX_PROFILING),1)
 AS_DEFS += -DTX_ENABLE_EXECUTION_CHANGE_NOTIFY
+endif
 
 ######################################
 # Assembly Include Paths
@@ -773,7 +836,9 @@ C_INCLUDES += -I../Custom/Common/Lib/rtmpdump
 C_INCLUDES += -I../Custom/Common/Lib/rtmpdump/librtmp
 C_INCLUDES += -I../Custom/Services/RTSP
 C_INCLUDES += -I../Custom/Services/Webhook
+C_INCLUDES += -I../Custom/Services/BleProv
 C_INCLUDES += -I../Custom/Services/Upload
+C_INCLUDES += -I../Custom/Services/RemoteCmd
 
 # Drivers - HAL & CMSIS
 C_INCLUDES += -I../Drivers/STM32N6xx_HAL_Driver/Inc
@@ -833,15 +898,15 @@ C_INCLUDES += -I../Secure_nsclib
 ######################################
 # Compiler and Linker Flags
 ######################################
-# C compiler flags (inherits COMMON_CFLAGS)
-CFLAGS = $(COMMON_CFLAGS) $(C_DEFS) $(C_INCLUDES)
+# C compiler flags (inherits COMMON_CFLAGS; override -O/-g for APP only)
+CFLAGS = $(filter-out -O% -g%,$(COMMON_CFLAGS)) $(APP_OPT) $(C_DEFS) $(C_INCLUDES)
 # Generate dependency information
 CFLAGS += -MMD -MP -MF"$(@:%.o=%.d)"
 # CMSE support for App
 CFLAGS += -mcmse
 
-# Assembler flags (inherits COMMON_ASFLAGS)
-ASFLAGS = $(COMMON_ASFLAGS) $(AS_DEFS) $(AS_INCLUDES)
+# Assembler flags (inherits COMMON_ASFLAGS; override -O/-g for APP only)
+ASFLAGS = $(filter-out -O% -g%,$(COMMON_ASFLAGS)) $(APP_AS_OPT) $(AS_DEFS) $(AS_INCLUDES)
 # CMSE support for App
 ASFLAGS += -mcmse
 

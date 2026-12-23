@@ -70,7 +70,8 @@ static int usbh_rndis_parse_resp(struct usbh_rndis *rndis_class)
 
     resp_generic = (rndis_generic_msg_t *)g_rndis_buf;
     if (resp_generic->MessageLength != ret) {
-        USB_LOG_ERR("resp length error, expect: %d, actual: %d\r\n", resp_generic->MessageLength, ret);
+        USB_LOG_ERR("resp length error, expect: %d, actual: %d\r\n",
+                    (int)resp_generic->MessageLength, ret);
         return -USB_ERR_RANGE;
     }
 
@@ -501,6 +502,17 @@ static int usbh_rndis_disconnect(struct usbh_hubport *hport, uint8_t intf)
     return ret;
 }
 
+/* NE302 local patch: true once the modem is no longer enumerated (unplug,
+ * class disconnect, host deinit). Checked before a submit error is treated
+ * as a host-side fault: on unplug the disconnect path reports LINK_DOWN. */
+static bool usbh_rndis_rx_device_gone(void)
+{
+    if (g_rndis_class.hport == NULL || g_rndis_class.hport->connected == false) {
+        return true;
+    }
+    return usbh_find_class_instance("/dev/rndis") == NULL;
+}
+
 void usbh_rndis_rx_thread(CONFIG_USB_OSAL_THREAD_SET_ARGV)
 {
     uint32_t g_rndis_rx_length;
@@ -516,6 +528,7 @@ void usbh_rndis_rx_thread(CONFIG_USB_OSAL_THREAD_SET_ARGV)
 find_class:
     // clang-format on
     g_rndis_class.connect_status = false;
+    g_rndis_rx_reasm_len = 0; /* NE302: a (re)started thread must not prepend a stale partial message */
     if (usbh_find_class_instance("/dev/rndis") == NULL) {
         USB_LOG_ERR("rndis rx diag: class instance gone (find_class)\r\n"); /* NE302 DIAG */
         goto delete;
@@ -545,13 +558,30 @@ find_class:
                 usb_osal_msleep(1);
                 continue;
             }
-            USB_LOG_ERR("rndis rx diag: bulk submit err %d\r\n", ret);
+            /* NE302 local patch: any other submit error used to end the rx
+             * thread for good while the netif stayed "up" — no rx, no
+             * LINK_DOWN, nothing ever recovered (iperf -> dead link). The
+             * device being gone is the unplug path (the class disconnect
+             * reports LINK_DOWN itself); with the device still enumerated
+             * this is a host-side fault (stall, I/O, -BUSY): report it so
+             * the netif driver takes the link down and the service's
+             * auto-reconnect re-initialises the driver. */
+            if (usbh_rndis_rx_device_gone()) {
+                USB_LOG_WRN("rndis rx diag: device gone (submit %d), rx thread exits\r\n", ret);
+                goto delete;
+            }
+            USB_LOG_ERR("rndis rx diag: bulk submit err %d, reporting link fault\r\n", ret);
+            usbh_rndis_rx_fault(ret);
             break;
         }
 
         g_rndis_rx_length = g_rndis_class.bulkin_urb.actual_length;
         if (g_rndis_rx_length == 0) {
             USB_LOG_WRN("rndis rx length is 0 but no zero required in spec\r\n");
+            continue;
+        }
+        if (g_rndis_rx_length > sizeof(g_rndis_rx_buffer)) {
+            USB_LOG_ERR("rndis rx length %u exceeds buffer\r\n", (unsigned int)g_rndis_rx_length);
             continue;
         }
 
@@ -594,6 +624,18 @@ find_class:
             }
             if (g_rndis_rx_length < pmsg->MessageLength) {
                 break; /* partial message: wait for the next transfer */
+            }
+
+            /* NE302 local patch: validate the data window against the message
+             * before handing it to lwip — a corrupt header used to be read
+             * past the reassembly buffer (out-of-bounds read). */
+            if (pmsg->DataOffset < (sizeof(rndis_data_packet_t) - sizeof(rndis_generic_msg_t)) ||
+                pmsg->DataOffset > pmsg->MessageLength - sizeof(rndis_generic_msg_t) ||
+                pmsg->DataLength > pmsg->MessageLength - sizeof(rndis_generic_msg_t) - pmsg->DataOffset) {
+                USB_LOG_ERR("Error rndis data window, offset:%u, doff:%u, dlen:%u\r\n",
+                            (unsigned int)pmg_offset, (unsigned int)pmsg->DataOffset, (unsigned int)pmsg->DataLength);
+                g_rndis_rx_length = 0; /* desynced: drop stream, resync on next transfer */
+                break;
             }
 
             uint8_t *buf = (uint8_t *)(g_rndis_rx_reasm + pmg_offset + sizeof(rndis_generic_msg_t) + pmsg->DataOffset);

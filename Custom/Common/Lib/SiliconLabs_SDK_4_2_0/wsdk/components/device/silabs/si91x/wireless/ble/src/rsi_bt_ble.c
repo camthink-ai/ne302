@@ -342,6 +342,16 @@ void rsi_add_remote_ble_dev_info(const rsi_ble_event_enhance_conn_status_t *remo
   SL_PRINTF(SL_RSI_ADD_REMOTE_BLE_DEV_INFO_TRIGGER, BLUETOOTH, LOG_INFO);
   rsi_bt_cb_t *le_cb = rsi_driver_cb->ble_cb;
 
+  // NE301 local patch: both CONN_STATUS and ENHANCE_CONN_STATUS can fire for
+  // the same link. Ignore a duplicate report so we neither occupy two slots
+  // nor leak an osMutexNew() handle.
+  for (uint8_t inx = 0; inx < (RSI_BLE_MAX_NBR_PERIPHERALS + RSI_BLE_MAX_NBR_CENTRALS); inx++) {
+    if (le_cb->remote_ble_info[inx].used
+        && !memcmp(le_cb->remote_ble_info[inx].remote_dev_bd_addr, remote_dev_info->dev_addr, RSI_DEV_ADDR_LEN)) {
+      return;
+    }
+  }
+
   for (uint8_t inx = 0; inx < (RSI_BLE_MAX_NBR_PERIPHERALS + RSI_BLE_MAX_NBR_CENTRALS); inx++) {
     if (!le_cb->remote_ble_info[inx].used) {
       memcpy(le_cb->remote_ble_info[inx].remote_dev_bd_addr, remote_dev_info->dev_addr, RSI_DEV_ADDR_LEN);
@@ -383,6 +393,7 @@ void rsi_remove_remote_ble_dev_info(const rsi_ble_event_disconnect_t *remote_dev
       le_cb->remote_ble_info[inx].max_buf_len          = 0;
       if (le_cb->remote_ble_info[inx].ble_buff_mutex) {
         osMutexDelete(le_cb->remote_ble_info[inx].ble_buff_mutex);
+        le_cb->remote_ble_info[inx].ble_buff_mutex = NULL;
       }
       break;
     }
@@ -629,7 +640,16 @@ uint16_t rsi_bt_global_cb_init(rsi_driver_cb_t *driver_cb, uint8_t *buffer)
  *             "NWP would not send card ready command response").
  */
 
-void rsi_bt_common_init(void)
+// NE301 local patch: bounded wait for BT card ready. The stock osWaitForever
+// acquire parks sl_wifi_init() for good when the NWP firmware carries no BT
+// stack, and on the init-after-deinit path noted above (no repeated card
+// ready) it would stall every NWP recovery re-init. Same 5 s budget as the
+// WLAN card-ready wait in sl_si91x_driver_init().
+#ifndef RSI_BT_CARD_READY_WAIT_MS
+#define RSI_BT_CARD_READY_WAIT_MS 5000
+#endif
+
+bool rsi_bt_common_init(void)
 {
   // Get bt_common_cb structure pointer
   rsi_bt_cb_t *bt_common_cb = rsi_driver_cb->bt_common_cb;
@@ -640,7 +660,7 @@ void rsi_bt_common_init(void)
     bt_common_cb->expected_response_type = 0;
     bt_common_cb->sync_rsp               = 0;
     bt_common_cb->state                  = RSI_BT_STATE_OPERMODE_DONE;
-    return;
+    return true;
   }
 #endif
 
@@ -649,15 +669,29 @@ void rsi_bt_common_init(void)
   bt_common_cb->sync_rsp               = 1;
 
   // Wait on BLE semaphore
-  if (bt_common_cb->bt_sem) {
-    osSemaphoreAcquire(bt_common_cb->bt_sem, osWaitForever);
+  if (bt_common_cb->bt_sem == NULL) {
+    bt_common_cb->expected_response_type = 0;
+    bt_common_cb->sync_rsp               = 0;
+    return false;
   }
+  uint32_t wait_start = osKernelGetTickCount();
+  if (osSemaphoreAcquire(bt_common_cb->bt_sem, RSI_BT_CARD_READY_WAIT_MS) != osOK) {
+    // Abandon the wait with the bookkeeping cleared: the BT stack is not
+    // reachable, and a late card ready must not be matched as this sync
+    // response.
+    bt_common_cb->expected_response_type = 0;
+    bt_common_cb->sync_rsp               = 0;
+    sl_debug_log("[WARN] [si91x_bt] BT card ready wait timed out after %d ms\r\n", RSI_BT_CARD_READY_WAIT_MS);
+    return false;
+  }
+  sl_debug_log("[DEBUG] [si91x_bt] BT card ready after %u ms\r\n", (unsigned)(osKernelGetTickCount() - wait_start));
 
 #ifdef SLI_SI91X_MCU_INTERFACE
   rsi_bt_common_card_ready_wait_done = true;
 #endif
 
   // BT card ready is received
+  return true;
 }
 /** @} */
 
@@ -2176,7 +2210,9 @@ uint16_t rsi_bt_prepare_le_pkt(uint16_t cmd_type, void *cmd_struct, sl_wifi_syst
     case RSI_BLE_CMD_INDICATE_SYNC: {
       payload_size = sizeof(rsi_ble_notify_att_value_t);
       memcpy(pkt->data, cmd_struct, payload_size);
-      le_cb->sync_rsp = 0;
+      // NE301 local patch: keep le_cb->sync_rsp = 1 so rsi_ble_indicate_value_sync()
+      // blocks for the NWP's 0x016F synchronous confirmation response rather than
+      // returning immediately on TX done with expected_response_type still armed.
     } break;
 
     //AE ENABLE
@@ -2433,13 +2469,23 @@ int32_t rsi_bt_driver_send_cmd(uint16_t cmd, void *cmd_struct, void *resp)
     bt_cb->sync_rsp               = 1;
   }
 
+  // Drain any stale token left by a previously timed-out response
+  if (bt_cb->bt_sem != NULL) {
+    (void)osSemaphoreAcquire(bt_cb->bt_sem, 0);
+  }
+
   status = sli_hal_si91x_ble_send_packet(pkt,
                                          sizeof(sl_wifi_system_packet_t) + (pkt->length & 0xFFF),
                                          sli_si91x_ble_send_packet_tx_status,
                                          pkt);
   if (status != SL_STATUS_OK && status != SL_STATUS_IN_PROGRESS) {
+    bt_cb->expected_response_type   = 0;
+    bt_cb->expected_response_buffer = NULL;
+    bt_cb->sync_rsp                 = 0;
     rsi_bt_set_status(bt_cb, status);
-    osSemaphoreRelease(bt_cb->bt_cmd_sem);
+    if (bt_cb->bt_cmd_sem != NULL) {
+      osSemaphoreRelease(bt_cb->bt_cmd_sem);
+    }
     SL_PRINTF(SL_RSI_ERROR_BT_COMMAND_SEND, BLUETOOTH, LOG_ERROR, "COMMAND: %2x, STATUS: %4x", cmd, status);
     sli_buffer_manager_free_buffer(pkt);
     return status;
@@ -2462,11 +2508,17 @@ int32_t rsi_bt_driver_send_cmd(uint16_t cmd, void *cmd_struct, void *resp)
   }
 
   SL_PRINTF(SL_RSI_BT_COMMAND_RESPONSE_STATUS, BLUETOOTH, LOG_INFO, "STATUS: %4x", status);
-  // Clear sync rsp variable
-  bt_cb->sync_rsp = 0;
+  // Always clear response expectations and sync flag before releasing bt_cmd_sem
+  // so a late response after a timeout/async command cannot dereference a dead
+  // stack buffer or match a stale opcode.
+  bt_cb->expected_response_type   = 0;
+  bt_cb->expected_response_buffer = NULL;
+  bt_cb->sync_rsp                 = 0;
 
   // Post the semaphore which is waiting on driver_send API
-  osSemaphoreRelease(bt_cb->bt_cmd_sem);
+  if (bt_cb->bt_cmd_sem != NULL) {
+    osSemaphoreRelease(bt_cb->bt_cmd_sem);
+  }
 
   // Return status
   return status;

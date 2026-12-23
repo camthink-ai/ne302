@@ -36,7 +36,7 @@
 #define MBEDTLS_AES_C
 #define MBEDTLS_AES_ALT
 #define MBEDTLS_HAL_AES_ALT
-#define MBEDTLS_CCM_C
+// #define MBEDTLS_CCM_C
 // #define MBEDTLS_CCM_ALT
 // #define MBEDTLS_HAL_CCM_ALT
 #define MBEDTLS_CIPHER_C
@@ -51,11 +51,11 @@
 #define MBEDTLS_SHA256_ALT
 #define MBEDTLS_HAL_SHA256_ALT
 #define MBEDTLS_SSL_CLI_C
-#define MBEDTLS_SSL_SRV_C
+// #define MBEDTLS_SSL_SRV_C
 #define MBEDTLS_SSL_TLS_C
 
 /* TLS protocol feature support */
-#define MBEDTLS_KEY_EXCHANGE_PSK_ENABLED
+// #define MBEDTLS_KEY_EXCHANGE_PSK_ENABLED
 #define MBEDTLS_SSL_PROTO_TLS1_2
 // #define MBEDTLS_SSL_PROTO_TLS1_3
 
@@ -93,9 +93,9 @@
 
 /* Error messages and TLS debugging traces
  * (huge code size increase, needed for tests/ssl-opt.sh) */
-#define MBEDTLS_DEBUG_C
-#define MBEDTLS_ERROR_C
-#define MBEDTLS_SELF_TEST
+//#define MBEDTLS_DEBUG_C
+//#define MBEDTLS_ERROR_C
+//#define MBEDTLS_SELF_TEST
 
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_X509_USE_C
@@ -119,7 +119,6 @@
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
 #define MBEDTLS_MD_CAN_SHA1
-#define MBEDTLS_DEBUG_C
 
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_ALT   

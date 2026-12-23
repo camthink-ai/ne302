@@ -161,6 +161,28 @@ static void sensor_power_off(void)
     HAL_GPIO_WritePin(PWR_SENSOR_ON_GPIO_Port, PWR_SENSOR_ON_Pin, GPIO_PIN_RESET);
 }
 
+/* NE302 IR-CUT independent power rail: PA6 HIGH = power ON, LOW = power OFF. */
+static void ircut_power_init(void)
+{
+    HAL_GPIO_WritePin(PWR_IRCUT_ON_GPIO_Port, PWR_IRCUT_ON_Pin, GPIO_PIN_RESET);
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = PWR_IRCUT_ON_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(PWR_IRCUT_ON_GPIO_Port, &GPIO_InitStruct);
+}
+
+static void ircut_power_on(void)
+{
+    HAL_GPIO_WritePin(PWR_IRCUT_ON_GPIO_Port, PWR_IRCUT_ON_Pin, GPIO_PIN_SET);
+}
+
+static void ircut_power_off(void)
+{
+    HAL_GPIO_WritePin(PWR_IRCUT_ON_GPIO_Port, PWR_IRCUT_ON_Pin, GPIO_PIN_RESET);
+}
+
 static void bat_det_power_init(void)
 {
     HAL_GPIO_WritePin(PWR_BAT_DET_ON_GPIO_Port, PWR_BAT_DET_ON_Pin, GPIO_PIN_RESET);
@@ -449,6 +471,7 @@ static void __attribute__((unused)) iogroup_power_off(void)
 
 power_desc pwr_descs[] = {
     {PWR_SENSOR_NAME, sensor_power_init, sensor_power_on, sensor_power_off},
+    {PWR_IRCUT_NAME, ircut_power_init, ircut_power_on, ircut_power_off},
     {PWR_BAT_DET_NAME, bat_det_power_init, bat_det_power_on, bat_det_power_off},
     {PWR_CODEC_NAME, codec_power_init, codec_power_on, codec_power_off},
     {PWR_PIR_NAME, pir_power_init, pir_power_on, pir_power_off},
@@ -562,6 +585,7 @@ static void power_manager_print_all_states(PowerManager *manager)
     osMutexRelease(manager->lock);
 }
 
+#if ENABLE_DEBUG_CLI
 static int pwr_cmd(int argc, char* argv[]) 
 {
     if (argc < 2) {
@@ -613,6 +637,7 @@ static void pwr_cmd_register(void)
 {
     debug_cmdline_register(pwr_cmd_table, sizeof(pwr_cmd_table) / sizeof(pwr_cmd_table[0]));
 }
+#endif /* ENABLE_DEBUG_CLI */
 
 void pwr_register(void)
 {
@@ -627,7 +652,8 @@ void pwr_register(void)
     dev->priv_data = &g_pwr;
 
     device_register(g_pwr.dev);
-    
-    
+
+#if ENABLE_DEBUG_CLI
     driver_cmd_register_callback(PWR_DEVICE_NAME, pwr_cmd_register);
+#endif
 }

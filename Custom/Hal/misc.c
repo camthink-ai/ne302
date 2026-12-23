@@ -8,6 +8,7 @@
 #include "main.h"
 #include "common_utils.h"
 #include "exti.h"
+#include "board_hw.h"
 
 static uint8_t key_read(void);
 static int light_get_value(uint8_t *rate);
@@ -156,7 +157,10 @@ static int misc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsigne
                 break;
             
             case MISC_CMD_PWM_SET_DUTY:
-                ((pwm_cfg_t *)misc->config)->duty = *ubuf;
+                ((pwm_cfg_t *)misc->config)->duty = (*ubuf > 100U) ? 100U : *ubuf;
+                break;
+            case MISC_CMD_PWM_GET_DUTY:
+                *ubuf = ((pwm_cfg_t *)misc->config)->duty;
                 break;
             default:
                 ret = AICAM_ERROR_NOT_SUPPORTED;
@@ -237,7 +241,7 @@ static int misc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsigne
                     if(cfg->int_cb != NULL) {
                         io_cfg->groups[idx].int_cb = cfg->int_cb;
                     }
-                    
+
                     if(io_cfg->groups[idx].int_cb != NULL) {
                         if(io_cfg->groups[idx].pin == GPIO_PIN_12) {
                             HAL_NVIC_SetPriority(EXTI12_IRQn, 5, 0);
@@ -329,9 +333,22 @@ static int key_init(void *priv)
     key_regitster_cb(&f_key, KEY_EVENT_LONG_PRESS, key_long_press);
     key->handle = (uint32_t)&f_key;
     key->mtx_id = osMutexNew(NULL);
+    if (key->mtx_id == NULL) {
+        LOG_DRV_ERROR("key_init: failed to create mutex\r\n");
+        key->handle = 0;
+        return -1;
+    }
     key->type = MISC_TYPE_BUTTON;
-    key_processId = osThreadNew(keyProcess, key, &keyTask_attributes);
     key->is_init = true;
+    key_processId = osThreadNew(keyProcess, key, &keyTask_attributes);
+    if (key_processId == NULL) {
+        LOG_DRV_ERROR("key_init: failed to create keyTask\r\n");
+        key->is_init = false;
+        osMutexDelete(key->mtx_id);
+        key->mtx_id = NULL;
+        key->handle = 0;
+        return -1;
+    }
     return 0;
 }
 
@@ -425,6 +442,8 @@ static void flash_lock(bool lock)
 static int flash_init(void *priv)
 {
     misc_t *flash = (misc_t *)priv;
+    /* NE302 shares MX_TIM3_Init PWM timing (PSC=199, ARR=4999, linear duty)
+     * across both standard and IR boards, with <15% kick-start in flash_on(). */
     MX_TIM3_Init();
 
     flash->config = (void *)&flash_cfg;
@@ -617,7 +636,7 @@ static __attribute__((unused)) void ind_ext_register(void)
     device_register(g_ind_ext.dev);
 }
 
-static void ind_ext_unregister(void)
+static __attribute__((unused)) void ind_ext_unregister(void)
 {
     if (g_ind_ext.dev) {
         device_unregister(g_ind_ext.dev);
@@ -640,11 +659,9 @@ static int light_get_value(uint8_t *rate)
     uint32_t voltage = 0;
     if(!g_light.is_init)
         return -1;
-    // pwr_manager_acquire(g_light.pwr_handle);
-    // osDelay(100);
+    /* NE302 ambient light sensor on PF3 (ADC1_IN16): shares the always-on
+     * sensor rail — no pwr_manager cycling and no settle delay needed. */
     ADC_get_value(&voltage, 1);
-    // pwr_manager_release(g_light.pwr_handle);
-    // LOG_SIMPLE("light  get  voltage :%ld \r\n",voltage);
     voltage *= 2;
     voltage = MIN(MAX(voltage, LIGHT_MIN_SENS), LIGHT_MAX_SENS);
     *rate = (uint8_t)((voltage - LIGHT_MIN_SENS) * 100 / (LIGHT_MAX_SENS - LIGHT_MIN_SENS));
@@ -657,7 +674,6 @@ static int light_init(void *priv)
     MX_ADC1_Init();
     light->mtx_id = osMutexNew(NULL);
     light->type = MISC_TYPE_ADC;
-    // light->pwr_handle = pwr_manager_get_handle(PWR_SENSOR_NAME);
     light->is_init = true;
     return 0;
 }
@@ -670,10 +686,6 @@ static int light_deinit(void *priv)
         osMutexDelete(light->mtx_id);
         light->mtx_id = NULL;
     }
-    // if (light->pwr_handle != 0) {
-    //     pwr_manager_release(light->pwr_handle);
-    //     light->pwr_handle = 0;
-    // }
     MX_ADC1_DeInit();
     return 0;
 }
@@ -861,7 +873,8 @@ int misc_register(void)
     key_register();
     flash_register();
     ind_register();
-    // ind_ext_register();
+    /* NE302 always wires PF3 to the ambient light sensor (ADC1_IN16) on both
+     * standard and IR boards — register light instead of ind_ext. */
     light_register();
     battery_register();
     io_register();
@@ -871,7 +884,7 @@ int misc_register(void)
     led_processId = osThreadNew(ledProcess, NULL, &ledTask_attributes);
     LOG_DRV_DEBUG("misc_register  end\r\n");
     return AICAM_OK;
-}  
+}
 
 int misc_unregister(void)
 {
@@ -884,7 +897,6 @@ int misc_unregister(void)
     battery_unregister();
     light_unregister();
     ind_unregister();
-    ind_ext_unregister();
     flash_unregister();
     key_unregister();
     io_unregister();

@@ -132,7 +132,7 @@ void verify_fsbl_version(const char *version)
     }
 
     unsigned int parsed_ver[4] = {0};
-    char fsbl_version[16] = {0};
+    char fsbl_version[24] = {0};
 
     ota_version_to_string(
         g_sys_state.slot[FIRMWARE_FSBL][SLOT_A].version,
@@ -247,7 +247,9 @@ int upgrade_write_chunk(upgrade_handle_t *handle, const void *chunk_data, size_t
     if (handle->current_offset + chunk_size > handle->total_size) return -1;
 
     uint32_t write_offset = handle->base_offset + handle->current_offset;
-    flash_write(write_offset, (void *)chunk_data, chunk_size);
+    if (flash_write(write_offset, (void *)chunk_data, chunk_size) != 0) {
+        return -1;
+    }
 
     handle->current_offset += chunk_size;
     return 0;

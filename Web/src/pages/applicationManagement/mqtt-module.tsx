@@ -27,6 +27,7 @@ type Errors = {
     port: ErrorType;
     topicReceive: ErrorType;
     topicReport: ErrorType;
+    stateTopic: ErrorType;
     clientId: ErrorType;
     caCert: ErrorType;
     clientCert: ErrorType;
@@ -44,7 +45,27 @@ export default function MqttModule() {
         e.preventDefault();
         setIsPasswordVisible(!isPasswordVisible);
     };
+    const DEFAULT_ADVANCED = {
+        keepalive: 180,
+        timeout_ms: 3000,
+        state_topic: '',
+        effective_state_topic: '',
+        remote_cmd_enable: false,
+        remote_cmd_listen_ms: 3000,
+        chunk_enable: true,
+        chunk_threshold: 1048576,
+        chunk_size: 102400,
+    };
     const [autoCheck, setAutoCheck] = useState(false);
+    const [advancedOpen, setAdvancedOpen] = useState(false);
+    const [advDraft, setAdvDraft] = useState({
+        state_topic: '',
+        remote_cmd_listen_ms: '3000',
+        chunk_threshold: '1048576',
+        chunk_size: '102400',
+        keepalive: '180',
+        timeout_ms: '3000',
+    });
     const [mqttConfig, setMqttConfig] = useState<SetMqttConfigReq>({
         connection: {
             hostname: '',
@@ -77,6 +98,7 @@ export default function MqttModule() {
             state: 0,
             version: '',
         },
+        advanced: { ...DEFAULT_ADVANCED },
     });
 
     const [errors, setErrors] = useState<Errors>({
@@ -93,6 +115,10 @@ export default function MqttModule() {
             message: '',
         },
         topicReport: {
+            error: false,
+            message: '',
+        },
+        stateTopic: {
             error: false,
             message: '',
         },
@@ -164,6 +190,15 @@ export default function MqttModule() {
             setErrors(prev => ({ ...prev, topicReport: { error: false, message: '' } }));
         }
 
+        const stateTopicVal = advDraft.state_topic.trim();
+        if (mqttConfig.advanced?.remote_cmd_enable && (stateTopicVal.length >= 128 || /[+#]/.test(stateTopicVal))) {
+            setErrors(prev => ({ ...prev, stateTopic: { error: true, message: 'sys.application_management.state_topic_error' } }));
+            setAdvancedOpen(true);
+            isValid = false;
+        } else {
+            setErrors(prev => ({ ...prev, stateTopic: { error: false, message: '' } }));
+        }
+
         if (mqttConfig.connection.client_id && mqttConfig.connection.client_id.length > 23) {
             setErrors(prev => ({ ...prev, clientId: { error: true, message: 'sys.application_management.client_id_error' } }));
             isValid = false;
@@ -209,11 +244,49 @@ export default function MqttModule() {
             {i18n._('common.upload')}
         </>
     );
+    const clampInt = (raw: string, fallback: number, min: number, max: number) => {
+        const v = parseInt(raw, 10);
+        if (!Number.isFinite(v)) return fallback;
+        return Math.min(max, Math.max(min, v));
+    };
+
+    const resolveAdvanced = (base = mqttConfig.advanced) => {
+        const cur = { ...DEFAULT_ADVANCED, ...(base || {}) };
+        const resolved = {
+            ...cur,
+            remote_cmd_listen_ms: clampInt(advDraft.remote_cmd_listen_ms, cur.remote_cmd_listen_ms, 0, 15000),
+            chunk_threshold: clampInt(advDraft.chunk_threshold, cur.chunk_threshold, 1024, 2097152),
+            chunk_size: clampInt(advDraft.chunk_size, cur.chunk_size, 1024, 524288),
+            keepalive: clampInt(advDraft.keepalive, cur.keepalive, 1, 65535),
+            timeout_ms: clampInt(advDraft.timeout_ms, cur.timeout_ms, 1, 65535),
+        };
+        if (cur.remote_cmd_enable) {
+            resolved.state_topic = advDraft.state_topic.trim();
+        } else {
+            delete (resolved as any).state_topic;
+        }
+        delete (resolved as any).effective_state_topic;
+        return resolved;
+    };
+
+    const syncAdvDraft = (adv: Partial<typeof DEFAULT_ADVANCED>) => {
+        setAdvDraft({
+            state_topic: adv.state_topic || '',
+            remote_cmd_listen_ms: String(adv.remote_cmd_listen_ms ?? DEFAULT_ADVANCED.remote_cmd_listen_ms),
+            chunk_threshold: String(adv.chunk_threshold ?? DEFAULT_ADVANCED.chunk_threshold),
+            chunk_size: String(adv.chunk_size ?? DEFAULT_ADVANCED.chunk_size),
+            keepalive: String(adv.keepalive ?? DEFAULT_ADVANCED.keepalive),
+            timeout_ms: String(adv.timeout_ms ?? DEFAULT_ADVANCED.timeout_ms),
+        });
+    };
+
     /**
      * @HACK 
      * Handle incomplete certificate initialization
      */
     const dealMqttConfig = (config: SetMqttConfigReq) => {
+        config.advanced = { ...DEFAULT_ADVANCED, ...(config.advanced || {}) };
+        syncAdvDraft(config.advanced);
         if (!config.authentication.ca_data || !config.authentication.ca_cert_path) {
             config.authentication.ca_data = '';
             config.authentication.ca_cert_path = '';
@@ -285,23 +358,41 @@ export default function MqttModule() {
         setMqttConfig({ ...mqttConfig, authentication: { ...mqttConfig.authentication, client_key_data: data, client_key_path: file.name } });
     }
 
+    const buildSubmitParams = () => {
+        const adv = resolveAdvanced();
+        const auth = { ...mqttConfig.authentication };
+        const params: SetMqttConfigReq = {
+            ...mqttConfig,
+            authentication: auth,
+            advanced: adv,
+        };
+        if (params.connection.protocol_type === 'mqtt') {
+            delete (params.authentication as any).ca_data;
+            delete (params.authentication as any).ca_cert_path;
+            delete (params.authentication as any).client_cert_data;
+            delete (params.authentication as any).client_cert_path;
+            delete (params.authentication as any).client_key_data;
+            delete (params.authentication as any).client_key_path;
+        }
+        return params;
+    };
+
     const handleSaveMqttConfig = async () => {
         try {
             setAutoCheck(true);
             const isValid = validateMqttConfig();
             if (!isValid) return false;
-            const params = { ...mqttConfig };
-            if (params.connection.protocol_type === 'mqtt') {
-                delete (params.authentication as any).ca_data;
-                delete (params.authentication as any).ca_cert_path;
-                delete (params.authentication as any).client_cert_data;
-                delete (params.authentication as any).client_cert_path;
-                delete (params.authentication as any).client_key_data;
-                delete (params.authentication as any).client_key_path;
+            const params = buildSubmitParams();
+            const saveRes = await setMqttConfigReq(params);
+            await initMqttConfig();
+            const data = (saveRes as any)?.data?.data || (saveRes as any)?.data || {};
+            if (data.reconnect_needed || data.connection_config_changed || data.topic_config_changed) {
+                toast.warning(i18n._('sys.application_management.configSavedReconnectNeeded'));
+            } else if (data.advanced_hot_changed) {
+                toast.success(i18n._('sys.application_management.configSavedHotApply'));
+            } else {
+                toast.success(i18n._('sys.application_management.configSuccess'));
             }
-            await setMqttConfigReq(params);
-            initMqttConfig();
-            toast.success(i18n._('sys.application_management.configSuccess'));
         } catch (error) {
             console.error('saveMqttConfig failed', error as Error);
             throw error;
@@ -316,15 +407,7 @@ export default function MqttModule() {
 
             const isValid = validateMqttConfig();
             if (!isValid) return false;
-            const params = { ...mqttConfig };
-            if (params.connection.protocol_type === 'mqtt') {
-                delete (params.authentication as any).ca_data;
-                delete (params.authentication as any).ca_cert_path;
-                delete (params.authentication as any).client_cert_data;
-                delete (params.authentication as any).client_cert_path;
-                delete (params.authentication as any).client_key_data;
-                delete (params.authentication as any).client_key_path;
-            }
+            const params = buildSubmitParams();
             await setMqttConfigReq(params);
             const res = await connectMqttReq();
             await initMqttConfig();
@@ -417,8 +500,8 @@ export default function MqttModule() {
     const confirmDisconnectMqtt = async () => {
         await disconnectMqtt();
         getMqttConfigReq().then(res => {
-            const newMqttConfig = res.data;
-            if (res.data.connection.protocol_type === 'mqtts') {
+            const newMqttConfig = dealMqttConfig(res.data);
+            if (newMqttConfig.connection.protocol_type === 'mqtts') {
                 newMqttConfig.connection.protocol_type = 'mqtt' as ProtocolType;
                 newMqttConfig.connection.port = 1883;
             } else {
@@ -605,6 +688,214 @@ export default function MqttModule() {
                                     )}
                                 </button>
                             </div>
+                        </div>
+                        <Separator />
+                        <div className="flex flex-col gap-2">
+                            <button
+                              type="button"
+                              className="flex items-center gap-1 text-sm text-text-secondary self-start bg-transparent border-none cursor-pointer p-0"
+                              onClick={() => setAdvancedOpen(open => !open)}
+                            >
+                                <SvgIcon
+                                  icon="right"
+                                  className={`h-4 w-4 transition-transform ${advancedOpen ? 'rotate-90' : ''}`}
+                                />
+                                {i18n._('sys.application_management.advanced_options')}
+                            </button>
+                            {advancedOpen && (() => {
+                                const renderAdvLabel = (labelKey: string, tipKey?: string) => (
+                                    <div className="flex items-center gap-1.5 pr-2 min-w-0">
+                                        <Label className="text-sm">{i18n._(labelKey)}</Label>
+                                        {tipKey && (
+                                            <Tooltip mbEnhance>
+                                                <TooltipTrigger>
+                                                    <SvgIcon icon="info" className="w-4 h-4 text-text-secondary cursor-pointer shrink-0" />
+                                                </TooltipTrigger>
+                                                <TooltipContent className="max-w-80 text-pretty">
+                                                    {i18n._(tipKey)}
+                                                </TooltipContent>
+                                            </Tooltip>
+                                        )}
+                                    </div>
+                                );
+                                return (
+                                <div className="border border-gray-200 border-solid p-3 rounded-md flex flex-col gap-3 bg-white/60">
+                                    <div className="flex justify-between gap-2 items-center">
+                                        {renderAdvLabel(
+                                            'sys.application_management.remote_cmd_enable',
+                                            'sys.application_management.remote_cmd_enable_hint'
+                                        )}
+                                        <Switch
+                                          checked={!!mqttConfig.advanced?.remote_cmd_enable}
+                                          onCheckedChange={(checked) => setMqttConfig({
+                                              ...mqttConfig,
+                                              advanced: {
+                                                  ...DEFAULT_ADVANCED,
+                                                  ...(mqttConfig.advanced || {}),
+                                                  remote_cmd_enable: checked,
+                                              },
+                                          })}
+                                        />
+                                    </div>
+                                    {!!mqttConfig.advanced?.remote_cmd_enable && (
+                                        <div className="border-l-2 border-gray-200 border-solid pl-3 ml-1 flex flex-col gap-3">
+                                            <div className="flex justify-between gap-2 items-center">
+                                                {renderAdvLabel(
+                                                    'sys.application_management.remote_cmd_listen_ms',
+                                                    'sys.application_management.remote_cmd_listen_ms_hint'
+                                                )}
+                                                <Input
+                                                  className="w-28 text-right shrink-0"
+                                                  variant="ghost"
+                                                  value={advDraft.remote_cmd_listen_ms}
+                                                  onChange={(e) => {
+                                                      const raw = (e.target as HTMLInputElement).value.replace(/[^\d]/g, '');
+                                                      setAdvDraft(prev => ({ ...prev, remote_cmd_listen_ms: raw }));
+                                                  }}
+                                                  onBlur={() => {
+                                                      const v = clampInt(advDraft.remote_cmd_listen_ms, mqttConfig.advanced?.remote_cmd_listen_ms ?? 3000, 0, 15000);
+                                                      setAdvDraft(prev => ({ ...prev, remote_cmd_listen_ms: String(v) }));
+                                                      setMqttConfig({
+                                                          ...mqttConfig,
+                                                          advanced: { ...DEFAULT_ADVANCED, ...(mqttConfig.advanced || {}), remote_cmd_listen_ms: v },
+                                                      });
+                                                  }}
+                                                />
+                                            </div>
+                                            <Separator />
+                                            <div className="flex flex-col gap-1">
+                                                <div className="flex justify-between gap-2 items-center">
+                                                    {renderAdvLabel(
+                                                        'sys.application_management.state_topic',
+                                                        'sys.application_management.state_topic_hint'
+                                                    )}
+                                                    <Input
+                                                      className="w-56 text-right shrink-0"
+                                                      variant="ghost"
+                                                      placeholder={mqttConfig.advanced?.effective_state_topic || i18n._('sys.application_management.state_topic_placeholder')}
+                                                      value={advDraft.state_topic}
+                                                      onChange={(e) => {
+                                                          const v = (e.target as HTMLInputElement).value;
+                                                          setAdvDraft(prev => ({ ...prev, state_topic: v }));
+                                                          setMqttConfig({
+                                                              ...mqttConfig,
+                                                              advanced: { ...DEFAULT_ADVANCED, ...(mqttConfig.advanced || {}), state_topic: v },
+                                                          });
+                                                      }}
+                                                    />
+                                                </div>
+                                                {errors.stateTopic.error && <p className="text-red-500 text-xs self-end">{i18n._(errors.stateTopic.message)}</p>}
+                                            </div>
+                                        </div>
+                                    )}
+                                    <Separator />
+                                    <div className="flex justify-between gap-2 items-center">
+                                        {renderAdvLabel(
+                                            'sys.application_management.chunk_enable',
+                                            'sys.application_management.chunk_enable_hint'
+                                        )}
+                                        <Switch
+                                          checked={mqttConfig.advanced?.chunk_enable ?? true}
+                                          onCheckedChange={(checked) => setMqttConfig({
+                                              ...mqttConfig,
+                                              advanced: {
+                                                  ...DEFAULT_ADVANCED,
+                                                  ...(mqttConfig.advanced || {}),
+                                                  chunk_enable: checked,
+                                              },
+                                          })}
+                                        />
+                                    </div>
+                                    {(mqttConfig.advanced?.chunk_enable ?? true) && (
+                                        <div className="border-l-2 border-gray-200 border-solid pl-3 ml-1 flex flex-col gap-3">
+                                            <div className="flex justify-between gap-2 items-center">
+                                                {renderAdvLabel('sys.application_management.chunk_threshold')}
+                                                <Input
+                                                  className="w-28 text-right shrink-0"
+                                                  variant="ghost"
+                                                  value={advDraft.chunk_threshold}
+                                                  onChange={(e) => {
+                                                      const raw = (e.target as HTMLInputElement).value.replace(/[^\d]/g, '');
+                                                      setAdvDraft(prev => ({ ...prev, chunk_threshold: raw }));
+                                                  }}
+                                                  onBlur={() => {
+                                                      const v = clampInt(advDraft.chunk_threshold, mqttConfig.advanced?.chunk_threshold ?? 1048576, 1024, 2097152);
+                                                      setAdvDraft(prev => ({ ...prev, chunk_threshold: String(v) }));
+                                                      setMqttConfig({
+                                                          ...mqttConfig,
+                                                          advanced: { ...DEFAULT_ADVANCED, ...(mqttConfig.advanced || {}), chunk_threshold: v },
+                                                      });
+                                                  }}
+                                                />
+                                            </div>
+                                            <Separator />
+                                            <div className="flex justify-between gap-2 items-center">
+                                                {renderAdvLabel('sys.application_management.chunk_size')}
+                                                <Input
+                                                  className="w-28 text-right shrink-0"
+                                                  variant="ghost"
+                                                  value={advDraft.chunk_size}
+                                                  onChange={(e) => {
+                                                      const raw = (e.target as HTMLInputElement).value.replace(/[^\d]/g, '');
+                                                      setAdvDraft(prev => ({ ...prev, chunk_size: raw }));
+                                                  }}
+                                                  onBlur={() => {
+                                                      const v = clampInt(advDraft.chunk_size, mqttConfig.advanced?.chunk_size ?? 102400, 1024, 524288);
+                                                      setAdvDraft(prev => ({ ...prev, chunk_size: String(v) }));
+                                                      setMqttConfig({
+                                                          ...mqttConfig,
+                                                          advanced: { ...DEFAULT_ADVANCED, ...(mqttConfig.advanced || {}), chunk_size: v },
+                                                      });
+                                                  }}
+                                                />
+                                            </div>
+                                        </div>
+                                    )}
+                                    <Separator />
+                                    <div className="flex justify-between gap-2 items-center">
+                                        {renderAdvLabel('sys.application_management.keepalive')}
+                                        <Input
+                                          className="w-28 text-right shrink-0"
+                                          variant="ghost"
+                                          value={advDraft.keepalive}
+                                          onChange={(e) => {
+                                              const raw = (e.target as HTMLInputElement).value.replace(/[^\d]/g, '');
+                                              setAdvDraft(prev => ({ ...prev, keepalive: raw }));
+                                          }}
+                                          onBlur={() => {
+                                              const v = clampInt(advDraft.keepalive, mqttConfig.advanced?.keepalive ?? 180, 1, 65535);
+                                              setAdvDraft(prev => ({ ...prev, keepalive: String(v) }));
+                                              setMqttConfig({
+                                                  ...mqttConfig,
+                                                  advanced: { ...DEFAULT_ADVANCED, ...(mqttConfig.advanced || {}), keepalive: v },
+                                              });
+                                          }}
+                                        />
+                                    </div>
+                                    <Separator />
+                                    <div className="flex justify-between gap-2 items-center">
+                                        {renderAdvLabel('sys.application_management.timeout_ms')}
+                                        <Input
+                                          className="w-28 text-right shrink-0"
+                                          variant="ghost"
+                                          value={advDraft.timeout_ms}
+                                          onChange={(e) => {
+                                              const raw = (e.target as HTMLInputElement).value.replace(/[^\d]/g, '');
+                                              setAdvDraft(prev => ({ ...prev, timeout_ms: raw }));
+                                          }}
+                                          onBlur={() => {
+                                              const v = clampInt(advDraft.timeout_ms, mqttConfig.advanced?.timeout_ms ?? 3000, 1, 65535);
+                                              setAdvDraft(prev => ({ ...prev, timeout_ms: String(v) }));
+                                              setMqttConfig({
+                                                  ...mqttConfig,
+                                                  advanced: { ...DEFAULT_ADVANCED, ...(mqttConfig.advanced || {}), timeout_ms: v },
+                                              });
+                                          }}
+                                        />
+                                    </div>
+                                </div>
+                                );
+                            })()}
                         </div>
                     </div>
                     {mqttConfig.connection.protocol_type === 'mqtts' && mqttsModule()}

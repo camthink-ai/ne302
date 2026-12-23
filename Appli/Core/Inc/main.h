@@ -173,6 +173,27 @@ void _Error_Handler_(void);
 void SystemClock_Config(void);
 void Fuse_Programming(void);
 
+/* NE302 IR-CUT filter control (PF12) & independent power supply enable
+ * (PA6, HIGH = power ON, LOW = power OFF). Polarity: HIGH = day (color),
+ * LOW = night (IR). Owned by the camera component (CAM_CMD_IRCUT_SET/GET,
+ * claimed in camera_init on IR boards; PA6 powered via PWR_IRCUT_NAME);
+ * never driven on standard boards. */
+#ifndef IR_CUT_A_Pin
+#define IR_CUT_A_Pin GPIO_PIN_12
+#endif
+
+#ifndef IR_CUT_A_GPIO_Port
+#define IR_CUT_A_GPIO_Port GPIOF
+#endif
+
+#ifndef PWR_IRCUT_ON_Pin
+#define PWR_IRCUT_ON_Pin GPIO_PIN_6
+#endif
+
+#ifndef PWR_IRCUT_ON_GPIO_Port
+#define PWR_IRCUT_ON_GPIO_Port GPIOA
+#endif
+
 #ifdef __cplusplus
 }
 #endif

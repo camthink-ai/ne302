@@ -6,28 +6,31 @@
 #include "camera.h"
 #include "enc.h"
 #include "draw.h"
-// #include "ai_process.h"
-#include "wifi.h"
 #include "misc.h"
 #include "pwr.h"
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
 #include "codec.h"
-#include "cat1.h"
+#endif
 #include "sd_file.h"
 #include "netif_manager.h"
 #include "wdg.h"
 #include "jpegc.h"
-#include "tls_test.h"
+#if ENABLE_TEST_MODULES
 #include "driver_test.h"
+#endif
 #include "nn.h"
 #include "mem.h"
 #include "u0_module.h"
 #include "quick_snapshot.h"
+#if ENABLE_THREADX_PROFILING
 #include "system_top.h"
+#endif
 #include "upgrade_manager.h"
-#include "json_config_internal.h"
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
 #include "SensorExt/i2c_tool/i2c_tool.h"
 #include "SensorExt/tft_st7789v/tft_st7789vw.h"
 #include "SensorExt/sensor_exemple/sensor_exemple.h"
+#endif
 
 #define QUICK_SNAPSHOT_CARE_WAKEUP_FLAG_MASK    (PWR_WAKEUP_FLAG_RTC_TIMING | PWR_WAKEUP_FLAG_RTC_ALARM_A | PWR_WAKEUP_FLAG_RTC_ALARM_B | PWR_WAKEUP_FLAG_CONFIG_KEY | PWR_WAKEUP_FLAG_PIR_HIGH | PWR_WAKEUP_FLAG_PIR_LOW | PWR_WAKEUP_FLAG_PIR_RISING | PWR_WAKEUP_FLAG_PIR_FALLING)
 
@@ -43,6 +46,10 @@ bool driver_core_init(void)
     // printf("driver_core_init \r\n");
     hal_mem_register();
     storage_register();
+    /* Prime the NVS-based IR-variant cache right after storage registration.
+     * NE302 has no hardware-revision strap pin; IR-CUT lives on PF12 with
+     * independent power on PA6. */
+    board_hw_init();
 #if ENABLE_U0_MODULE
     u0_module_register();
 #endif
@@ -72,27 +79,22 @@ bool driver_core_init(void)
     netif_manager_register();
 #endif
     netif_manager_register_commands();
-    // wifi_register();
-    // tls_test_register();
-    // cat1_register();
 
+#if ENABLE_THREADX_PROFILING
     system_top_register();
-    
-#if !NETIF_WIFI_HALOW_IS_ENABLE
+#endif
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
+    i2c_tool_register();
     codec_register();
     tft_st7789vw_register_commands();
-#endif
-    i2c_tool_register();
     sensor_exemple_register_commands();
+#endif
 
     LOG_DRV_DEBUG("driver_core_init end \r\n");
+#if ENABLE_TEST_MODULES
     driver_test_main();
+#endif
     set_slot_boot_success(FIRMWARE_APP, true);
-
-    /* Detect the board revision strap last: the quick-snapshot pipeline is
-     * already registered above, and the osDelay-based sampling yields the
-     * CPU so the capture path is not stalled. */
-    board_hw_init();
 
     return true;
 }

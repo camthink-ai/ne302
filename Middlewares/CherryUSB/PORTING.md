@@ -148,6 +148,14 @@ Keep these when rebasing the vendored tree (drop only if upstream fixed them):
    instead of exiting. In dwc2 buffer-dma mode the controller driver
    error-completes bulk URBs on NAK (idle modem NAKs every IN poll), which
    killed the rx thread as soon as the modem went idle.
+   Any OTHER submit
+   error while the device is still enumerated is reported through the new
+   `usbh_rndis_rx_fault()` hook (netif driver takes the link down, service
+   auto-reconnect re-initialises the driver) instead of ending the thread
+   for good with the netif still "up" and nothing ever recovering. The
+   parser also validates the data window (DataOffset/DataLength against
+   MessageLength) before handing a frame to lwip, and a (re)started thread
+   clears the reassembly buffer.
 7. `osal/usb_osal_threadx.c` — thread_create copies the name into the thread
    allocation. ThreadX stores the name POINTER (no copy); upstream callers
    (usbh_hub snprintf's a stack buffer) left dangling pointers — thread names
@@ -183,6 +191,27 @@ Keep these when rebasing the vendored tree (drop only if upstream fixed them):
    (close/open/start) when 4 recoveries yield no completion — this heals
    the USB2 port reset that a USB1 cold init can trigger (HPRT PRST
    observed; the camera re-enumerates behind the stream's back).
+
+11. `port/dwc2/usb_hc_dwc2.c` — **double completion of a sync URB** (seen as
+   `usbh_rndis` "Error rndis packet message, offset:98, remain:98" followed
+   by "bulk submit err -6" and a dead 4G link under iperf). Patch #10's
+   early-completion branch calls `dwc2_halt()`, which early-returns when the
+   core finished its own halt (CHH) in the meantime — WITHOUT masking or
+   clearing anything. XFRC|CHH stayed pending and unmasked, the IRQ handler
+   re-entered before the submitter released the channel, found
+   `chan->urb == urb` and completed the SAME URB again: `actual_length`
+   doubled (98 -> 196 bytes parsed: the second half was stale buffer) and the
+   second `sem_give` left a token nobody took, which woke the NEXT URB on that
+   channel before it ran and returned `-USB_ERR_BUSY` (-6).
+   Fix: (a) `dwc2_urb_waitup()` detaches a sync URB (`chan->urb`,
+   `urb->hcpriv`) BEFORE giving the semaphore — the handlers drop a late
+   completion (the OUT handler gained the same urb==NULL guard as IN) and
+   `usbh_kill_urb()` ignores a detached URB; (b) the early-completion branch
+   masks + clears the channel's HCINT before halting; (c) `usbh_submit_urb()`
+   drains any stale token right after `dwc2_chan_alloc()` (the URB is not
+   armed yet, so every token is stale by definition); (d) the timeout path
+   decides halt-vs-release inside the interrupt window, since a detached
+   URB would otherwise leak its channel.
 
 ## Known limitations
 

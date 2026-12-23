@@ -22,7 +22,8 @@
 #define CONFIG_USB_PRINTF(...) printf(__VA_ARGS__)
 
 #ifndef CONFIG_USB_DBG_LEVEL
-#define CONFIG_USB_DBG_LEVEL USB_DBG_INFO
+/* WARNING+: drops [I/USB] dwc2 fifo dumps / enum chatter on the console. */
+#define CONFIG_USB_DBG_LEVEL USB_DBG_WARNING
 #endif
 
 /* Plain serial console: no ANSI colors in USB logs. */
@@ -61,6 +62,15 @@
 #ifndef CONFIG_USBDEV_EP0_STACKSIZE
 #define CONFIG_USBDEV_EP0_STACKSIZE 2048
 #endif
+
+/* EP0 thread intentionally OFF. CherryUSB's EP0 thread posts only an event
+ * type to a depth-1 mq while the setup packet lives in a shared buffer:
+ * a bus reset that arrives while usbd_ep0 is still handling the previous
+ * SETUP races the hardware reopen and drops the next GET_DESCRIPTOR, so
+ * the device stays cfg:0 across Windows' ~5.6s port-reset retries. EP0
+ * stays in IRQ; heavy work (netif, printf, OUT re-arm) is already deferred
+ * off that path. */
+/* #define CONFIG_USBDEV_EP0_THREAD */
 
 /* Composite device: RNDIS NIC (lwip pbuf IO) + CDC-ACM console. */
 #define CONFIG_USBDEV_RNDIS_USING_LWIP

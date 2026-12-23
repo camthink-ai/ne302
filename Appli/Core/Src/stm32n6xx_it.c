@@ -20,13 +20,11 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "stm32n6xx_it.h"
-#include "netif_manager.h"
 #include "cmw_camera.h"
 #include "debug.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "spi.h"
-#include "i2s.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -51,7 +49,7 @@
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN PFP */
-
+extern void wdg_ewi_irq_capture(uint32_t exc_return, uint32_t entry_sp);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -104,9 +102,10 @@ static void fault_dump_frames(uint32_t exc_return, uint32_t entry_sp)
 /* External variables --------------------------------------------------------*/
 extern DMA_HandleTypeDef handle_HPDMA1_Channel7;
 extern DMA_HandleTypeDef handle_HPDMA1_Channel6;
-extern DMA_HandleTypeDef handle_HPDMA1_Channel1;
-extern DMA_HandleTypeDef handle_HPDMA1_Channel0;
+extern DMA_HandleTypeDef handle_HPDMA1_Channel13;
+extern DMA_HandleTypeDef handle_HPDMA1_Channel12;
 extern JPEG_HandleTypeDef hjpeg;
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
 extern DMA_NodeTypeDef Node_GPDMA1_Channel6;
 extern DMA_QListTypeDef List_GPDMA1_Channel6;
 extern DMA_HandleTypeDef handle_GPDMA1_Channel6;
@@ -115,6 +114,7 @@ extern DMA_QListTypeDef List_GPDMA1_Channel5;
 extern DMA_HandleTypeDef handle_GPDMA1_Channel5;
 extern SAI_HandleTypeDef hsai_BlockA1;
 extern SAI_HandleTypeDef hsai_BlockB1;
+#endif
 extern SD_HandleTypeDef hsd1;
 extern DMA_HandleTypeDef handle_HPDMA1_Channel5;
 extern DMA_HandleTypeDef handle_HPDMA1_Channel4;
@@ -168,7 +168,7 @@ void NMI_Handler(void)
   /* USER CODE END NonMaskableInt_IRQn 1 */
 }
 
-__attribute__((noreturn)) static void hardfault_body(uint32_t exc_return, uint32_t entry_sp)
+__attribute__((used, noreturn)) static void hardfault_body(uint32_t exc_return, uint32_t entry_sp)
 {
   fault_dump_frames(exc_return, entry_sp);
   printf("HardFault CFSR=0x%08lx BFAR=0x%08lx MMFAR=0x%08lx HFSR=0x%08lx\r\n",
@@ -188,7 +188,20 @@ __attribute__((naked)) void HardFault_Handler(void)
                   "b hardfault_body");
 }
 
-__attribute__((noreturn)) static void memmanage_body(uint32_t exc_return, uint32_t entry_sp)
+/**
+  * @brief IWDG Early Wakeup Interrupt (~2s before hardware reset).
+  *        Naked entry preserves EXC_RETURN (LR) and stacked-frame SP so
+  *        wdg_ewi_irq_capture() records the exact interrupted PC/LR/BT and
+  *        ThreadX thread state into Backup SRAM, then returns via EXC_RETURN.
+  */
+__attribute__((naked)) void IWDG_IRQHandler(void)
+{
+  __asm volatile ("mov r0, lr\n"
+                  "mov r1, sp\n"
+                  "b wdg_ewi_irq_capture");
+}
+
+__attribute__((used, noreturn)) static void memmanage_body(uint32_t exc_return, uint32_t entry_sp)
 {
   volatile uint32_t cfsr  = SCB->CFSR;
   volatile uint32_t mmfar = SCB->MMFAR;
@@ -501,31 +514,31 @@ void GPDMA1_Channel9_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles HPDMA1 Channel 0 global interrupt.
+  * @brief This function handles HPDMA1 Channel 12 global interrupt.
   */
-void HPDMA1_Channel0_IRQHandler(void)
+void HPDMA1_Channel12_IRQHandler(void)
 {
-  /* USER CODE BEGIN HPDMA1_Channel0_IRQn 0 */
+  /* USER CODE BEGIN HPDMA1_Channel12_IRQn 0 */
 
-  /* USER CODE END HPDMA1_Channel0_IRQn 0 */
-  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel0);
-  /* USER CODE BEGIN HPDMA1_Channel0_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel12_IRQn 0 */
+  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel12);
+  /* USER CODE BEGIN HPDMA1_Channel12_IRQn 1 */
 
-  /* USER CODE END HPDMA1_Channel0_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel12_IRQn 1 */
 }
 
 /**
-  * @brief This function handles HPDMA1 Channel 1 global interrupt.
+  * @brief This function handles HPDMA1 Channel 13 global interrupt.
   */
-void HPDMA1_Channel1_IRQHandler(void)
+void HPDMA1_Channel13_IRQHandler(void)
 {
-  /* USER CODE BEGIN HPDMA1_Channel1_IRQn 0 */
+  /* USER CODE BEGIN HPDMA1_Channel13_IRQn 0 */
 
-  /* USER CODE END HPDMA1_Channel1_IRQn 0 */
-  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel1);
-  /* USER CODE BEGIN HPDMA1_Channel1_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel13_IRQn 0 */
+  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel13);
+  /* USER CODE BEGIN HPDMA1_Channel13_IRQn 1 */
 
-  /* USER CODE END HPDMA1_Channel1_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel13_IRQn 1 */
 }
 /**
 * @brief This function handles GPDMA1 Channel 1 global interrupt.
@@ -582,6 +595,7 @@ void GPDMA1_Channel4_IRQHandler(void)
   /* USER CODE END GPDMA1_Channel4_IRQn 1 */
 }
 
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
 /**
   * @brief This function handles GPDMA1 Channel 5 global interrupt.
   */
@@ -637,6 +651,7 @@ void SAI1_B_IRQHandler(void)
 
   /* USER CODE END SAI1_B_IRQn 1 */
 }
+#endif
 
 /**
   * @brief This function handles I2C1 Event interrupt.

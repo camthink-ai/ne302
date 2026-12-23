@@ -10,6 +10,8 @@
 #include "web_api.h"
 #include "web_server.h"
 #include "system_service.h"
+#include "json_config_mgr.h"
+#include "remote_cmd.h"
 #include "cJSON.h"
 #include "buffer_mgr.h"
 #include <string.h>
@@ -56,6 +58,18 @@ static void free_mqtt_config_strings(ms_mqtt_config_t *config)
         buffer_free(config->authentication.client_key_path);
         config->authentication.client_key_path = NULL;
     }
+    if (config->authentication.ca_data) {
+        buffer_free(config->authentication.ca_data);
+        config->authentication.ca_data = NULL;
+    }
+    if (config->authentication.client_cert_data) {
+        buffer_free(config->authentication.client_cert_data);
+        config->authentication.client_cert_data = NULL;
+    }
+    if (config->authentication.client_key_data) {
+        buffer_free(config->authentication.client_key_data);
+        config->authentication.client_key_data = NULL;
+    }
     if (config->last_will.topic) {
         buffer_free(config->last_will.topic);
         config->last_will.topic = NULL;
@@ -95,12 +109,12 @@ static aicam_result_t parse_report_content(const cJSON *item, uint8_t *mode)
 }
 
 /**
- * @brief Safe string comparison, handle NULL pointers
+ * @brief Safe string comparison, treating NULL and "" as equal
  */
 static int safe_strcmp(const char* str1, const char* str2) {
-    if (str1 == NULL && str2 == NULL) return 0;
-    if (str1 == NULL || str2 == NULL) return 1;
-    return strcmp(str1, str2);
+    const char *a = str1 ? str1 : "";
+    const char *b = str2 ? str2 : "";
+    return strcmp(a, b);
 }
 
 /**
@@ -257,7 +271,6 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
     cJSON_AddStringToObject(connection, "protocol_type", config.authentication.ca_path ? "mqtts" : "mqtt");
     //cJSON_AddNumberToObject(connection, "protocol_version", config.base.protocol_ver);
     //cJSON_AddBoolToObject(connection, "clean_session", config.base.clean_session);
-    //cJSON_AddNumberToObject(connection, "keepalive", config.base.keepalive);
     cJSON_AddItemToObject(response_json, "connection", connection);
     
     // Add authentication settings
@@ -305,7 +318,6 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
         cJSON_AddStringToObject(topics, "data_receive_topic", topic_config.data_receive_topic);
         cJSON_AddStringToObject(topics, "data_report_topic", topic_config.data_report_topic);
         // cJSON_AddStringToObject(topics, "status_topic", topic_config.status_topic);
-        // cJSON_AddStringToObject(topics, "command_topic", topic_config.command_topic);
         cJSON_AddItemToObject(response_json, "topics", topics);
         
 
@@ -314,7 +326,6 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
         cJSON_AddNumberToObject(qos, "data_receive_qos", topic_config.data_receive_qos);    
         cJSON_AddNumberToObject(qos, "data_report_qos", topic_config.data_report_qos);
         // cJSON_AddNumberToObject(qos, "status_qos", topic_config.status_qos);
-        // cJSON_AddNumberToObject(qos, "command_qos", topic_config.command_qos);
         cJSON_AddItemToObject(response_json, "qos", qos);
 
         cJSON_AddStringToObject(response_json, "report_content", report_content_to_str(topic_config.report_content));
@@ -330,15 +341,44 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
 
         //cJSON *auto_subscribe = cJSON_CreateObject();
         //cJSON_AddBoolToObject(auto_subscribe, "auto_subscribe_receive", topic_config.auto_subscribe_receive);
-        //cJSON_AddBoolToObject(auto_subscribe, "auto_subscribe_command", topic_config.auto_subscribe_command);
         //cJSON_AddItemToObject(response_json, "auto_subscribe", auto_subscribe);
         
-        // cJSON *message_config = cJSON_CreateObject();
-        // cJSON_AddBoolToObject(message_config, "enable_status_report", topic_config.enable_status_report);
-        // cJSON_AddNumberToObject(message_config, "status_report_interval_ms", topic_config.status_report_interval_ms);
-        // cJSON_AddBoolToObject(message_config, "enable_heartbeat", topic_config.enable_heartbeat);
-        // cJSON_AddNumberToObject(message_config, "heartbeat_interval_ms", topic_config.heartbeat_interval_ms);
-        // cJSON_AddItemToObject(response_json, "message_config", message_config);
+        // Advanced knobs (collapsed in the web UI)
+        cJSON *advanced = cJSON_CreateObject();
+        if (advanced) {
+            cJSON_AddNumberToObject(advanced, "keepalive", config.base.keepalive);
+            cJSON_AddNumberToObject(advanced, "timeout_ms", config.network.timeout_ms);
+            /* Custom CT-Remote/1 state topic (empty = auto-derive <prefix>/state). */
+            const char *raw_state =
+                (topic_config.status_topic[0] != '\0' &&
+                 strcmp(topic_config.status_topic, "aicam/status") != 0)
+                    ? topic_config.status_topic
+                    : "";
+            char eff_state[MAX_TOPIC_LENGTH] = {0};
+            (void)mqtt_service_get_state_topic(eff_state, sizeof(eff_state));
+            cJSON_AddStringToObject(advanced, "state_topic", raw_state);
+            cJSON_AddStringToObject(advanced, "effective_state_topic", eff_state);
+            mqtt_service_advanced_config_t adv_cfg;
+            if (mqtt_service_get_advanced_config(&adv_cfg) == AICAM_OK) {
+                cJSON_AddBoolToObject(advanced, "remote_cmd_enable",
+                                      adv_cfg.remote_cmd_enable ? 1 : 0);
+                cJSON_AddNumberToObject(advanced, "remote_cmd_listen_ms",
+                                        adv_cfg.remote_cmd_listen_ms);
+                cJSON_AddBoolToObject(advanced, "chunk_enable",
+                                      adv_cfg.chunk_enable ? 1 : 0);
+                cJSON_AddNumberToObject(advanced, "chunk_threshold",
+                                        adv_cfg.chunk_threshold);
+                cJSON_AddNumberToObject(advanced, "chunk_size",
+                                        adv_cfg.chunk_size);
+            } else {
+                cJSON_AddBoolToObject(advanced, "remote_cmd_enable", 0);
+                cJSON_AddNumberToObject(advanced, "remote_cmd_listen_ms", 3000);
+                cJSON_AddBoolToObject(advanced, "chunk_enable", MQTT_CHUNK_ENABLE_DEFAULT ? 1 : 0);
+                cJSON_AddNumberToObject(advanced, "chunk_threshold", MQTT_CHUNK_THRESHOLD_DEFAULT);
+                cJSON_AddNumberToObject(advanced, "chunk_size", MQTT_CHUNK_SIZE_DEFAULT);
+            }
+            cJSON_AddItemToObject(response_json, "advanced", advanced);
+        }
     }
     
     // Add service status
@@ -458,6 +498,27 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
                                   "telemetry_batch_bytes must be 512 to 16384");
     }
 
+    // Validate optional state_topic (advanced.state_topic or topics.status_topic)
+    cJSON *adv_req_check = cJSON_GetObjectItem(request_json, "advanced");
+    cJSON *topics_req_check = cJSON_GetObjectItem(request_json, "topics");
+    cJSON *state_topic_req = NULL;
+    if (adv_req_check && cJSON_IsObject(adv_req_check)) {
+        state_topic_req = cJSON_GetObjectItem(adv_req_check, "state_topic");
+    }
+    if (!state_topic_req && topics_req_check && cJSON_IsObject(topics_req_check)) {
+        state_topic_req = cJSON_GetObjectItem(topics_req_check, "status_topic");
+    }
+    if (state_topic_req) {
+        if (!cJSON_IsString(state_topic_req) ||
+            strlen(state_topic_req->valuestring) >= MAX_TOPIC_LENGTH ||
+            strchr(state_topic_req->valuestring, '#') != NULL ||
+            strchr(state_topic_req->valuestring, '+') != NULL) {
+            cJSON_Delete(request_json);
+            return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                      "state_topic must be under 128 characters without '#' or '+' wildcards");
+        }
+    }
+
     // Get current configuration
     ms_mqtt_config_t config;
     aicam_result_t result = mqtt_service_get_config(&config);
@@ -467,8 +528,9 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
     }
     
     
-    // Track if connection-related config changed
+    // Track if connection-related config changed (needs MQTT reconnect to apply)
     aicam_bool_t connection_config_changed = AICAM_FALSE;
+    aicam_bool_t topic_config_changed = AICAM_FALSE;
     
     // Update connection settings
     cJSON *connection = cJSON_GetObjectItem(request_json, "connection");
@@ -502,7 +564,97 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
         }
         
         // Note: protocol_type is read-only, derived from ca_data presence
-        // Note: protocol_version, clean_session, keepalive are not exposed in GET handler
+        // Note: protocol_version / clean_session stay internal
+    }
+
+    /* Advanced: keepalive / socket timeout / remote_cmd / chunking */
+    cJSON *advanced = cJSON_GetObjectItem(request_json, "advanced");
+    aicam_bool_t advanced_hot_changed = AICAM_FALSE;
+    mqtt_service_advanced_config_t adv_cfg;
+    aicam_bool_t have_adv =
+        (mqtt_service_get_advanced_config(&adv_cfg) == AICAM_OK) ? AICAM_TRUE : AICAM_FALSE;
+
+    if (advanced && cJSON_IsObject(advanced)) {
+        cJSON *keepalive = cJSON_GetObjectItem(advanced, "keepalive");
+        if (keepalive && cJSON_IsNumber(keepalive) && keepalive->valueint > 0) {
+            int ka = keepalive->valueint;
+            if (ka > 65535) {
+                ka = 65535;
+            }
+            if (config.base.keepalive != ka) {
+                config.base.keepalive = ka;
+                connection_config_changed = AICAM_TRUE;
+            }
+        }
+        cJSON *send_to = cJSON_GetObjectItem(advanced, "timeout_ms");
+        if (send_to && cJSON_IsNumber(send_to) && send_to->valueint > 0) {
+            int v = send_to->valueint;
+            if (v > 65535) {
+                v = 65535;
+            }
+            if (config.network.timeout_ms != v) {
+                config.network.timeout_ms = v;
+                connection_config_changed = AICAM_TRUE;
+            }
+        }
+        if (have_adv) {
+            cJSON *rc_en = cJSON_GetObjectItem(advanced, "remote_cmd_enable");
+            if (rc_en && cJSON_IsBool(rc_en)) {
+                aicam_bool_t en = cJSON_IsTrue(rc_en) ? AICAM_TRUE : AICAM_FALSE;
+                if (adv_cfg.remote_cmd_enable != en) {
+                    adv_cfg.remote_cmd_enable = en;
+                    advanced_hot_changed = AICAM_TRUE;
+                    /* Birth/LWT registration on CONNECT is gated by remote_cmd_enable;
+                     * command gating applies live, while broker LWT/Birth refresh on reconnect. */
+                    connection_config_changed = AICAM_TRUE;
+                }
+            }
+            cJSON *rc_lsn = cJSON_GetObjectItem(advanced, "remote_cmd_listen_ms");
+            if (rc_lsn && cJSON_IsNumber(rc_lsn) && rc_lsn->valueint >= 0) {
+                uint32_t lsn = (uint32_t)rc_lsn->valueint;
+                if (lsn > 15000u) {
+                    lsn = 15000u;
+                }
+                if (adv_cfg.remote_cmd_listen_ms != lsn) {
+                    adv_cfg.remote_cmd_listen_ms = lsn;
+                    advanced_hot_changed = AICAM_TRUE;
+                }
+            }
+            cJSON *chk_en = cJSON_GetObjectItem(advanced, "chunk_enable");
+            if (chk_en && cJSON_IsBool(chk_en)) {
+                aicam_bool_t en = cJSON_IsTrue(chk_en) ? AICAM_TRUE : AICAM_FALSE;
+                if (adv_cfg.chunk_enable != en) {
+                    adv_cfg.chunk_enable = en;
+                    advanced_hot_changed = AICAM_TRUE;
+                }
+            }
+            cJSON *chk_th = cJSON_GetObjectItem(advanced, "chunk_threshold");
+            if (chk_th && cJSON_IsNumber(chk_th) && chk_th->valuedouble > 0) {
+                uint32_t th = (uint32_t)chk_th->valuedouble;
+                if (th < MQTT_CHUNK_THRESHOLD_MIN) {
+                    th = MQTT_CHUNK_THRESHOLD_MIN;
+                } else if (th > MQTT_CHUNK_THRESHOLD_MAX) {
+                    th = MQTT_CHUNK_THRESHOLD_MAX;
+                }
+                if (adv_cfg.chunk_threshold != th) {
+                    adv_cfg.chunk_threshold = th;
+                    advanced_hot_changed = AICAM_TRUE;
+                }
+            }
+            cJSON *chk_sz = cJSON_GetObjectItem(advanced, "chunk_size");
+            if (chk_sz && cJSON_IsNumber(chk_sz) && chk_sz->valuedouble > 0) {
+                uint32_t sz = (uint32_t)chk_sz->valuedouble;
+                if (sz < MQTT_CHUNK_SIZE_MIN) {
+                    sz = MQTT_CHUNK_SIZE_MIN;
+                } else if (sz > MQTT_CHUNK_SIZE_MAX) {
+                    sz = MQTT_CHUNK_SIZE_MAX;
+                }
+                if (adv_cfg.chunk_size != sz) {
+                    adv_cfg.chunk_size = sz;
+                    advanced_hot_changed = AICAM_TRUE;
+                }
+            }
+        }
     }
     
     // Update authentication settings
@@ -613,41 +765,73 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
     cJSON *topics = cJSON_GetObjectItem(request_json, "topics");
     cJSON *qos = cJSON_GetObjectItem(request_json, "qos");
 
-    if (topics || qos || report_content || telemetry_enabled || telemetry_topic || telemetry_qos || telemetry_format ||
+    if (topics || qos || state_topic_req || report_content || telemetry_enabled || telemetry_topic || telemetry_qos || telemetry_format ||
         telemetry_batch_ms || telemetry_batch_bytes) {
         mqtt_service_topic_config_t topic_config;
         result = mqtt_service_get_topic_config(&topic_config);
         if (result == AICAM_OK) {
+            char old_eff_state[MAX_TOPIC_LENGTH] = {0};
+            (void)mqtt_service_get_state_topic(old_eff_state, sizeof(old_eff_state));
             // Update topics (only data_receive_topic and data_report_topic are exposed in GET handler)
             if (topics && cJSON_IsObject(topics)) {
                 cJSON *data_receive_topic = cJSON_GetObjectItem(topics, "data_receive_topic");
                 if (data_receive_topic && cJSON_IsString(data_receive_topic)) {
+                    if (strncmp(topic_config.data_receive_topic, data_receive_topic->valuestring,
+                                sizeof(topic_config.data_receive_topic)) != 0) {
+                        topic_config_changed = AICAM_TRUE;
+                    }
                     strncpy(topic_config.data_receive_topic, data_receive_topic->valuestring, sizeof(topic_config.data_receive_topic) - 1);
                     topic_config.data_receive_topic[sizeof(topic_config.data_receive_topic) - 1] = '\0';
                 }
                 
                 cJSON *data_report_topic = cJSON_GetObjectItem(topics, "data_report_topic");
                 if (data_report_topic && cJSON_IsString(data_report_topic)) {
+                    if (strncmp(topic_config.data_report_topic, data_report_topic->valuestring,
+                                sizeof(topic_config.data_report_topic)) != 0) {
+                        topic_config_changed = AICAM_TRUE;
+                    }
                     strncpy(topic_config.data_report_topic, data_report_topic->valuestring, sizeof(topic_config.data_report_topic) - 1);
                     topic_config.data_report_topic[sizeof(topic_config.data_report_topic) - 1] = '\0';
                 }
-                
-                // Note: status_topic and command_topic are not exposed in GET handler
+            }
+
+            if (state_topic_req && cJSON_IsString(state_topic_req)) {
+                const char *st_in = state_topic_req->valuestring;
+                while (*st_in == ' ' || *st_in == '\t') {
+                    st_in++;
+                }
+                char cleaned[MAX_TOPIC_LENGTH] = {0};
+                strncpy(cleaned, st_in, sizeof(cleaned) - 1);
+                size_t clen = strlen(cleaned);
+                while (clen > 0 && (cleaned[clen - 1] == ' ' || cleaned[clen - 1] == '\t')) {
+                    cleaned[--clen] = '\0';
+                }
+                if (strcmp(cleaned, "aicam/status") == 0) {
+                    cleaned[0] = '\0';
+                }
+                strncpy(topic_config.status_topic, cleaned, sizeof(topic_config.status_topic) - 1);
+                topic_config.status_topic[sizeof(topic_config.status_topic) - 1] = '\0';
             }
             
             // Update QoS settings (only data_receive_qos and data_report_qos are exposed in GET handler)
             if (qos && cJSON_IsObject(qos)) {
                 cJSON *data_receive_qos = cJSON_GetObjectItem(qos, "data_receive_qos");
                 if (data_receive_qos && cJSON_IsNumber(data_receive_qos)) {
+                    if (topic_config.data_receive_qos != (int)data_receive_qos->valueint) {
+                        topic_config_changed = AICAM_TRUE;
+                    }
                     topic_config.data_receive_qos = (int)data_receive_qos->valueint;
                 }
                 
                 cJSON *data_report_qos = cJSON_GetObjectItem(qos, "data_report_qos");
                 if (data_report_qos && cJSON_IsNumber(data_report_qos)) {
+                    if (topic_config.data_report_qos != (int)data_report_qos->valueint) {
+                        topic_config_changed = AICAM_TRUE;
+                    }
                     topic_config.data_report_qos = (int)data_report_qos->valueint;
                 }
                 
-                // Note: status_qos and command_qos are not exposed in GET handler
+                // Note: status_qos is not exposed in GET handler
             }
             
             // Note: auto_subscribe and message_config are not exposed in GET handler
@@ -682,15 +866,37 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
             result = mqtt_service_set_topic_config(&topic_config);
             if (result != AICAM_OK) {
                 cJSON_Delete(request_json);
+                free_mqtt_config_strings(&config);
                 return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set MQTT topic configuration");
             }
+            if (state_topic_req) {
+                char new_eff_state[MAX_TOPIC_LENGTH] = {0};
+                (void)mqtt_service_get_state_topic(new_eff_state, sizeof(new_eff_state));
+                if (strcmp(old_eff_state, new_eff_state) != 0) {
+                    topic_config_changed = AICAM_TRUE;
+                }
+            }
+        }
+    }
+
+    if (have_adv && advanced_hot_changed) {
+        result = mqtt_service_set_advanced_config(&adv_cfg);
+        if (result != AICAM_OK) {
+            cJSON_Delete(request_json);
+            free_mqtt_config_strings(&config);
+            return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to apply advanced MQTT settings");
         }
     }
     
     result = mqtt_service_set_config(&config);
     if (result != AICAM_OK) {
         cJSON_Delete(request_json);
+        free_mqtt_config_strings(&config);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set MQTT base configuration");
+    }
+
+    if (have_adv && advanced_hot_changed) {
+        remote_cmd_reload_config();
     }
     
     
@@ -699,12 +905,25 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
     cJSON_AddStringToObject(response_json, "message", "MQTT configuration updated successfully");
     cJSON_AddBoolToObject(response_json, "success", true);
     
-    if (connection_config_changed) {
-        cJSON_AddBoolToObject(response_json, "connection_config_changed", true);
-        cJSON_AddStringToObject(response_json, "action_taken", "disconnected_and_ready_for_reconnect");
-        cJSON_AddStringToObject(response_json, "next_step", "call /api/v1/apps/mqtt/connect to reconnect with new config");
+    /* Reconnect needed when broker identity/auth/TLS/keepalive/outbox/presence change,
+     * or when receive/report/state topics/QoS change (re-subscribe / LWT refresh).
+     * remote_cmd_listen_ms and chunk_* take effect without MQTT reconnect;
+     * remote_cmd_enable applies command gating live and flags reconnect for Birth/LWT. */
+    aicam_bool_t reconnect_needed =
+        (connection_config_changed || topic_config_changed) ? AICAM_TRUE : AICAM_FALSE;
+    cJSON_AddBoolToObject(response_json, "connection_config_changed",
+                          connection_config_changed ? 1 : 0);
+    cJSON_AddBoolToObject(response_json, "topic_config_changed",
+                          topic_config_changed ? 1 : 0);
+    cJSON_AddBoolToObject(response_json, "advanced_hot_changed",
+                          advanced_hot_changed ? 1 : 0);
+    cJSON_AddBoolToObject(response_json, "reconnect_needed",
+                          reconnect_needed ? 1 : 0);
+    if (reconnect_needed) {
+        cJSON_AddStringToObject(response_json, "action_taken", "ready_for_reconnect");
+        cJSON_AddStringToObject(response_json, "next_step",
+                                "call /api/v1/apps/mqtt/disconnect then /connect (or use Connect button)");
     } else {
-        cJSON_AddBoolToObject(response_json, "connection_config_changed", false);
         cJSON_AddStringToObject(response_json, "action_taken", "configuration_updated_only");
     }
     
@@ -1239,6 +1458,9 @@ static aicam_result_t mqtt_capture_handler(http_handler_context_t* ctx)
     cJSON_AddBoolToObject(response_json, "store_to_sd", store_to_sd);
     cJSON_AddNumberToObject(response_json, "chunk_size", chunk_size);
     cJSON_AddNumberToObject(response_json, "duration_ms", resp.duration_ms);
+    /* TRUE: the capture was dropped by the AI inference filter (policy
+     * behavior) - the web UI shows a distinct toast instead of "success". */
+    cJSON_AddBoolToObject(response_json, "ai_filtered", resp.ai_filtered);
 
     json_string = cJSON_Print(response_json);
     cJSON_Delete(response_json);

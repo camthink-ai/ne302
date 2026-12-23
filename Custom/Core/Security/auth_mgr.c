@@ -357,6 +357,29 @@ auth_result_t auth_mgr_get_password(char *password_buffer, size_t buffer_size)
     return AUTH_RESULT_SUCCESS;
 }
 
+auth_result_t auth_mgr_apply_config(const char *admin_password,
+                                    uint32_t session_timeout_ms,
+                                    aicam_bool_t enable_session_timeout)
+{
+    if (!g_auth_mgr.is_initialized) {
+        return AUTH_RESULT_INTERNAL_ERROR;
+    }
+
+    AUTH_MUTEX_LOCK(g_auth_mgr.mutex);
+    g_auth_mgr.config.session_timeout_ms = session_timeout_ms;
+    g_auth_mgr.config.enable_session_timeout = enable_session_timeout;
+    if (admin_password && admin_password[0] != '\0') {
+        strncpy(g_auth_mgr.config.admin_password, admin_password,
+                sizeof(g_auth_mgr.config.admin_password) - 1);
+        g_auth_mgr.config.admin_password[sizeof(g_auth_mgr.config.admin_password) - 1] = '\0';
+        auth_mgr_hash_password(g_auth_mgr.config.admin_password, g_auth_mgr.admin_password_hash);
+    }
+    AUTH_MUTEX_UNLOCK(g_auth_mgr.mutex);
+
+    LOG_CORE_INFO("Auth manager configuration applied live");
+    return AUTH_RESULT_SUCCESS;
+}
+
 /* ==================== Utility Functions Implementation ==================== */
 
 const char* auth_result_to_string(auth_result_t result)

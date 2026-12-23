@@ -14,6 +14,7 @@ This site is deployed on GitHub Pages from the `docs/` directory of the reposito
 - [Photo Capture & Upload Flow](/photo-capture-upload-flow) — full pipeline of button/RTC-wakeup capture and MQTT upload
 - [RTMP API](/api/RTMP_API) · [PIR Sensor API](/api/PIR_SENSOR_API) · [PoE Network API](/api/PoE_Network_API)
 - [Video Stream Hub Design](/design/VIDEO_STREAM_HUB_UPGRADE)
+- [BLE Provisioning Server](/design/ble-ct-prov-server) — CT-Prov/1 over Bluetooth: provisioning window, pairing, limits, differences from the protocol documents
 
 ## Maintenance & Sync Mechanism
 

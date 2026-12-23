@@ -42,6 +42,10 @@ int usbh_rndis_keepalive(struct usbh_rndis *rndis_class);
 
 void usbh_rndis_run(struct usbh_rndis *rndis_class);
 void usbh_rndis_stop(struct usbh_rndis *rndis_class);
+/* NE302 local patch: the rx thread gives up while the device is still
+ * enumerated (host-side fault). The netif driver takes the link down and
+ * lets the service auto-reconnect re-initialise the driver. */
+void usbh_rndis_rx_fault(int err);
 
 uint8_t *usbh_rndis_get_eth_txbuf(void);
 int usbh_rndis_eth_output(uint32_t buflen);

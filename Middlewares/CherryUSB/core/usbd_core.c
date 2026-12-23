@@ -83,6 +83,19 @@ USB_NOCACHE_RAM_SECTION struct usbd_core_priv {
 
 struct usbd_bus g_usbdev_bus[CONFIG_USBDEV_MAX_BUS];
 
+/* tx_msg/rx_msg and intf_altsetting are fixed [16]; ep&0x7f / wIndex can
+ * be 0..127/255. Unbounded writes smash past rx_msg into event_handler
+ * (offset 0x41c) — sticky cfg:0 and rare HardFault (PC≈0x00400000) in
+ * usbd_event_reset_handler. */
+#define USBD_EP_IDX_MAX 16u
+
+/* Sticky cfg:0 breadcrumbs — IRQ updates, usbd_diag_dump() prints. */
+#define USBD_SETUP_RING 4u
+static volatile uint32_t g_usbd_diag_setup[CONFIG_USBDEV_MAX_BUS];
+static volatile uint32_t g_usbd_diag_setup_since_rst[CONFIG_USBDEV_MAX_BUS];
+static struct usb_setup_packet g_usbd_setup_ring[CONFIG_USBDEV_MAX_BUS][USBD_SETUP_RING];
+static uint8_t g_usbd_setup_ring_pos[CONFIG_USBDEV_MAX_BUS];
+
 static void usbd_class_event_notify_handler(uint8_t busid, uint8_t event, void *arg);
 
 static void usbd_print_setup(struct usb_setup_packet *setup)
@@ -96,7 +109,6 @@ static void usbd_print_setup(struct usb_setup_packet *setup)
                 setup->wLength);
 }
 
-#if (CONFIG_USB_DBG_LEVEL >= USB_DBG_LOG)
 static const char *usb_ep0_state_string[] = {
     "setup",
     "indata",
@@ -104,7 +116,6 @@ static const char *usb_ep0_state_string[] = {
     "instatus",
     "outstatus"
 };
-#endif
 
 static bool is_device_configured(uint8_t busid)
 {
@@ -124,17 +135,24 @@ static bool is_device_configured(uint8_t busid)
  */
 static bool usbd_set_endpoint(uint8_t busid, const struct usb_endpoint_descriptor *ep)
 {
+    uint8_t idx = ep->bEndpointAddress & 0x7f;
+
     USB_LOG_DBG("Open ep:0x%02x type:%u mps:%u\r\n",
                 ep->bEndpointAddress,
                 USB_GET_ENDPOINT_TYPE(ep->bmAttributes),
                 USB_GET_MAXPACKETSIZE(ep->wMaxPacketSize));
 
+    if (idx >= USBD_EP_IDX_MAX) {
+        USB_LOG_ERR("Open ep:0x%02x index overflow\r\n", ep->bEndpointAddress);
+        return false;
+    }
+
     if (ep->bEndpointAddress & 0x80) {
-        g_usbd_core[busid].tx_msg[ep->bEndpointAddress & 0x7f].ep_mps = USB_GET_MAXPACKETSIZE(ep->wMaxPacketSize);
-        g_usbd_core[busid].tx_msg[ep->bEndpointAddress & 0x7f].ep_mult = USB_GET_MULT(ep->wMaxPacketSize);
+        g_usbd_core[busid].tx_msg[idx].ep_mps = USB_GET_MAXPACKETSIZE(ep->wMaxPacketSize);
+        g_usbd_core[busid].tx_msg[idx].ep_mult = USB_GET_MULT(ep->wMaxPacketSize);
     } else {
-        g_usbd_core[busid].rx_msg[ep->bEndpointAddress & 0x7f].ep_mps = USB_GET_MAXPACKETSIZE(ep->wMaxPacketSize);
-        g_usbd_core[busid].rx_msg[ep->bEndpointAddress & 0x7f].ep_mult = USB_GET_MULT(ep->wMaxPacketSize);
+        g_usbd_core[busid].rx_msg[idx].ep_mps = USB_GET_MAXPACKETSIZE(ep->wMaxPacketSize);
+        g_usbd_core[busid].rx_msg[idx].ep_mult = USB_GET_MULT(ep->wMaxPacketSize);
     }
 
     return usbd_ep_open(busid, ep) == 0 ? true : false;
@@ -538,6 +556,7 @@ static bool usbd_std_device_req_handler(uint8_t busid, struct usb_setup_packet *
             if (value == 0) {
                 g_usbd_core[busid].configuration = 0;
             } else if (!usbd_set_configuration(busid, value, 0)) {
+                USB_LOG_ERR("SET_CONFIGURATION %u failed (ep open/parse)\r\n", value);
                 ret = false;
             } else {
                 g_usbd_core[busid].configuration = value;
@@ -647,11 +666,21 @@ static bool usbd_std_interface_req_handler(uint8_t busid, struct usb_setup_packe
             ret = false;
             break;
         case USB_REQUEST_GET_INTERFACE:
+            /* Host wIndex is 0..255; intf_altsetting is [16]. Unbounded
+             * writes smash into tx_msg/rx_msg/event_handler. */
+            if (intf_num >= USBD_EP_IDX_MAX ||
+                intf_num >= g_usbd_core[busid].intf_offset) {
+                return false;
+            }
             (*data)[0] = g_usbd_core[busid].intf_altsetting[intf_num];
             *len = 1;
             break;
 
         case USB_REQUEST_SET_INTERFACE:
+            if (intf_num >= USBD_EP_IDX_MAX ||
+                intf_num >= g_usbd_core[busid].intf_offset) {
+                return false;
+            }
             g_usbd_core[busid].intf_altsetting[intf_num] = LO_BYTE(setup->wValue);
             usbd_set_interface(busid, setup->wIndex, setup->wValue);
             *len = 0;
@@ -678,11 +707,18 @@ static bool usbd_std_interface_req_handler(uint8_t busid, struct usb_setup_packe
 static bool usbd_std_endpoint_req_handler(uint8_t busid, struct usb_setup_packet *setup, uint8_t **data, uint32_t *len)
 {
     uint8_t ep = (uint8_t)setup->wIndex;
+    uint8_t ep_idx = ep & 0x7f;
     bool ret = true;
     uint8_t stalled;
 
     /* Only when device is configured, then endpoint requests can be valid. */
     if (!is_device_configured(busid)) {
+        return false;
+    }
+
+    /* Host wIndex is 0..255; DWC2 indexes DIEP/DOEP and in_ep/out_ep[16]
+     * with no further bounds check (and 1u<<ep_idx for OUT re-arm). */
+    if (ep_idx >= USBD_EP_IDX_MAX) {
         return false;
     }
 
@@ -699,10 +735,12 @@ static bool usbd_std_endpoint_req_handler(uint8_t busid, struct usb_setup_packet
             break;
         case USB_REQUEST_CLEAR_FEATURE:
             if (setup->wValue == USB_FEATURE_ENDPOINT_HALT) {
-                USB_LOG_ERR("ep:%02x clear halt\r\n", ep);
+                /* Host pipe reset — normal recovery traffic, not a device
+                 * fault. Keep off ERR: this runs on the EP0 path and a
+                 * blocking printf here delays the status stage. */
+                USB_LOG_DBG("ep:%02x clear halt\r\n", ep);
 
                 usbd_ep_clear_stall(busid, ep);
-                break;
             } else {
                 ret = false;
             }
@@ -710,7 +748,7 @@ static bool usbd_std_endpoint_req_handler(uint8_t busid, struct usb_setup_packet
             break;
         case USB_REQUEST_SET_FEATURE:
             if (setup->wValue == USB_FEATURE_ENDPOINT_HALT) {
-                USB_LOG_ERR("ep:%02x set halt\r\n", ep);
+                USB_LOG_WRN("ep:%02x set halt\r\n", ep);
 
                 usbd_ep_set_stall(busid, ep);
             } else {
@@ -977,21 +1015,39 @@ void usbd_event_resume_handler(uint8_t busid)
 
 void usbd_event_suspend_handler(uint8_t busid)
 {
-    if (g_usbd_core[busid].device_address > 0) {
-        g_usbd_core[busid].is_suspend = true;
-        g_usbd_core[busid].event_handler(busid, USBD_EVENT_SUSPEND);
+    /* USB aborts an in-flight control transfer across suspend. Do this
+     * even at address 0: mid-enum GET_DESCRIPTOR + host/VM suspend left
+     * ep0=indata forever while DSTS.SUSPSTS stuck (soft state never
+     * cleared because the old addr>0 gate skipped this path). */
+    if (g_usbd_core[busid].ep0_next_state != USBD_EP0_STATE_SETUP) {
+        g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+        g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+        g_usbd_core[busid].ep0_data_buf_residue = 0;
+        g_usbd_core[busid].ep0_data_buf_len = 0;
+        g_usbd_core[busid].zlp_flag = false;
     }
+
+    g_usbd_core[busid].is_suspend = true;
+    g_usbd_core[busid].event_handler(busid, USBD_EVENT_SUSPEND);
 }
 
 void usbd_event_reset_handler(uint8_t busid)
 {
     struct usb_endpoint_descriptor ep0;
 
+    g_usbd_diag_setup_since_rst[busid] = 0;
+
     usbd_set_address(busid, 0);
     g_usbd_core[busid].device_address = 0;
     g_usbd_core[busid].configuration = 0;
+    g_usbd_core[busid].is_suspend = false;
     g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+    g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+    g_usbd_core[busid].ep0_data_buf_residue = 0;
+    g_usbd_core[busid].ep0_data_buf_len = 0;
+    g_usbd_core[busid].zlp_flag = false;
     g_usbd_core[busid].speed = USB_SPEED_UNKNOWN;
+    memset(g_usbd_core[busid].intf_altsetting, 0, sizeof(g_usbd_core[busid].intf_altsetting));
 
     USB_ASSERT_MSG(g_usbd_core[busid].descriptors->device_descriptor_callback != NULL,
                    "device_descriptor_callback is NULL\r\n");
@@ -1016,6 +1072,13 @@ void usbd_event_reset_handler(uint8_t busid)
 static void __usbd_event_ep0_setup_complete_handler(uint8_t busid, struct usb_setup_packet *setup)
 {
     uint8_t *buf;
+    uint8_t pos;
+
+    g_usbd_diag_setup[busid]++;
+    g_usbd_diag_setup_since_rst[busid]++;
+    pos = g_usbd_setup_ring_pos[busid];
+    g_usbd_setup_ring[busid][pos] = *setup;
+    g_usbd_setup_ring_pos[busid] = (uint8_t)((pos + 1u) % USBD_SETUP_RING);
 
     USB_LOG_DBG("[%s] 0x%02x 0x%02x 0x%04x 0x%04x 0x%04x\r\n",
                 usb_ep0_state_string[usbd_get_ep0_next_state(busid)],
@@ -1113,6 +1176,21 @@ static void usbd_event_ep0_in_complete_handler(uint8_t busid, uint8_t ep, uint32
 
     (void)ep;
 
+    /* Symmetric to EP0 OUT: bogus actual length underflows residue and
+     * re-arms a huge IN write past req_data. */
+    if (nbytes > g_usbd_core[busid].ep0_data_buf_residue) {
+        USB_LOG_ERR("EP0 IN len %u > residue %u, stall\r\n",
+                    (unsigned int)nbytes,
+                    (unsigned int)g_usbd_core[busid].ep0_data_buf_residue);
+        g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+        g_usbd_core[busid].ep0_data_buf_residue = 0;
+        g_usbd_core[busid].ep0_data_buf_len = 0;
+        g_usbd_core[busid].zlp_flag = false;
+        g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+        usbd_ep_set_stall(busid, USB_CONTROL_IN_EP0);
+        return;
+    }
+
     g_usbd_core[busid].ep0_data_buf += nbytes;
     g_usbd_core[busid].ep0_data_buf_residue -= nbytes;
 
@@ -1170,6 +1248,21 @@ static void usbd_event_ep0_out_complete_handler(uint8_t busid, uint8_t ep, uint3
                 (unsigned int)g_usbd_core[busid].ep0_data_buf_residue);
 
     if (nbytes > 0) {
+        /* DWC2 can report a bogus actual length after FIFO/rounding glitches.
+         * Unsigned residue underflow then arms a huge OUT read past req_data
+         * into intf/tx_msg/event_handler (sticky cfg:0 / rare HardFault). */
+        if (nbytes > g_usbd_core[busid].ep0_data_buf_residue) {
+            USB_LOG_ERR("EP0 OUT len %u > residue %u, stall\r\n",
+                        (unsigned int)nbytes,
+                        (unsigned int)g_usbd_core[busid].ep0_data_buf_residue);
+            g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+            g_usbd_core[busid].ep0_data_buf_residue = 0;
+            g_usbd_core[busid].ep0_data_buf_len = 0;
+            g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+            usbd_ep_set_stall(busid, USB_CONTROL_IN_EP0);
+            return;
+        }
+
         g_usbd_core[busid].ep0_data_buf += nbytes;
         g_usbd_core[busid].ep0_data_buf_residue -= nbytes;
 
@@ -1201,15 +1294,27 @@ static void usbd_event_ep0_out_complete_handler(uint8_t busid, uint8_t ep, uint3
 
 void usbd_event_ep_in_complete_handler(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
-    if (g_usbd_core[busid].tx_msg[ep & 0x7f].cb) {
-        g_usbd_core[busid].tx_msg[ep & 0x7f].cb(busid, ep, nbytes);
+    uint8_t idx = ep & 0x7f;
+
+    if (idx >= USBD_EP_IDX_MAX) {
+        USB_LOG_ERR("IN complete ep:0x%02x index overflow\r\n", ep);
+        return;
+    }
+    if (g_usbd_core[busid].tx_msg[idx].cb) {
+        g_usbd_core[busid].tx_msg[idx].cb(busid, ep, nbytes);
     }
 }
 
 void usbd_event_ep_out_complete_handler(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
-    if (g_usbd_core[busid].rx_msg[ep & 0x7f].cb) {
-        g_usbd_core[busid].rx_msg[ep & 0x7f].cb(busid, ep, nbytes);
+    uint8_t idx = ep & 0x7f;
+
+    if (idx >= USBD_EP_IDX_MAX) {
+        USB_LOG_ERR("OUT complete ep:0x%02x index overflow\r\n", ep);
+        return;
+    }
+    if (g_usbd_core[busid].rx_msg[idx].cb) {
+        g_usbd_core[busid].rx_msg[idx].cb(busid, ep, nbytes);
     }
 }
 
@@ -1228,6 +1333,10 @@ void usbd_desc_register(uint8_t busid, const struct usb_descriptor *desc)
 
 void usbd_add_interface(uint8_t busid, struct usbd_interface *intf)
 {
+    if (g_usbd_core[busid].intf_offset >= USBD_EP_IDX_MAX) {
+        USB_LOG_ERR("usbd_add_interface: intf table full\r\n");
+        return;
+    }
     intf->intf_num = g_usbd_core[busid].intf_offset;
     g_usbd_core[busid].intf[g_usbd_core[busid].intf_offset] = intf;
     g_usbd_core[busid].intf_offset++;
@@ -1235,30 +1344,46 @@ void usbd_add_interface(uint8_t busid, struct usbd_interface *intf)
 
 void usbd_add_endpoint(uint8_t busid, struct usbd_endpoint *ep)
 {
+    uint8_t idx = ep->ep_addr & 0x7f;
+
+    if (idx >= USBD_EP_IDX_MAX) {
+        USB_LOG_ERR("usbd_add_endpoint: ep:0x%02x index overflow\r\n", ep->ep_addr);
+        return;
+    }
     if (ep->ep_addr & 0x80) {
-        g_usbd_core[busid].tx_msg[ep->ep_addr & 0x7f].ep = ep->ep_addr;
-        g_usbd_core[busid].tx_msg[ep->ep_addr & 0x7f].cb = ep->ep_cb;
+        g_usbd_core[busid].tx_msg[idx].ep = ep->ep_addr;
+        g_usbd_core[busid].tx_msg[idx].cb = ep->ep_cb;
     } else {
-        g_usbd_core[busid].rx_msg[ep->ep_addr & 0x7f].ep = ep->ep_addr;
-        g_usbd_core[busid].rx_msg[ep->ep_addr & 0x7f].cb = ep->ep_cb;
+        g_usbd_core[busid].rx_msg[idx].ep = ep->ep_addr;
+        g_usbd_core[busid].rx_msg[idx].cb = ep->ep_cb;
     }
 }
 
 uint16_t usbd_get_ep_mps(uint8_t busid, uint8_t ep)
 {
+    uint8_t idx = ep & 0x7f;
+
+    if (idx >= USBD_EP_IDX_MAX) {
+        return 0;
+    }
     if (ep & 0x80) {
-        return g_usbd_core[busid].tx_msg[ep & 0x7f].ep_mps;
+        return g_usbd_core[busid].tx_msg[idx].ep_mps;
     } else {
-        return g_usbd_core[busid].rx_msg[ep & 0x7f].ep_mps;
+        return g_usbd_core[busid].rx_msg[idx].ep_mps;
     }
 }
 
 uint8_t usbd_get_ep_mult(uint8_t busid, uint8_t ep)
 {
+    uint8_t idx = ep & 0x7f;
+
+    if (idx >= USBD_EP_IDX_MAX) {
+        return 0;
+    }
     if (ep & 0x80) {
-        return g_usbd_core[busid].tx_msg[ep & 0x7f].ep_mult;
+        return g_usbd_core[busid].tx_msg[idx].ep_mult;
     } else {
-        return g_usbd_core[busid].rx_msg[ep & 0x7f].ep_mult;
+        return g_usbd_core[busid].rx_msg[idx].ep_mult;
     }
 }
 
@@ -1293,6 +1418,70 @@ int usbd_send_remote_wakeup(uint8_t busid)
 uint8_t usbd_get_ep0_next_state(uint8_t busid)
 {
     return g_usbd_core[busid].ep0_next_state;
+}
+
+int usbd_diag_enum_active(uint8_t busid)
+{
+    if (busid >= CONFIG_USBDEV_MAX_BUS) {
+        return 0;
+    }
+    /* Only address means mid-enum. Do NOT use setup_since_rst: the sticky
+     * case (host USBRST + GET_DESCRIPTOR fail loop) always has SETUPs after
+     * each reset, which would permanently suppress the dump. */
+    return (g_usbd_core[busid].device_address != 0) ? 1 : 0;
+}
+
+void usbd_diag_dump(uint8_t busid)
+{
+    struct usbd_core_priv *c;
+    uint8_t i;
+    uint8_t pos;
+    uint8_t st;
+
+    if (busid >= CONFIG_USBDEV_MAX_BUS) {
+        return;
+    }
+
+    c = &g_usbd_core[busid];
+    st = c->ep0_next_state;
+    if (st >= (sizeof(usb_ep0_state_string) / sizeof(usb_ep0_state_string[0]))) {
+        st = 0;
+    }
+
+    USB_LOG_ERR("[usbd] cfg=%u addr=%u ep0=%s residue=%lu len=%lu "
+                "buf_off=%ld eh=%p descriptors=%p\r\n",
+                (unsigned)c->configuration,
+                (unsigned)c->device_address,
+                usb_ep0_state_string[st],
+                (unsigned long)c->ep0_data_buf_residue,
+                (unsigned long)c->ep0_data_buf_len,
+                (long)(c->ep0_data_buf - c->req_data),
+                (void *)c->event_handler,
+                (void *)c->descriptors);
+    USB_LOG_ERR("[usbd] setup_total=%lu setup_since_rst=%lu "
+                "last=%02x/%02x/%04x/%04x/%04x\r\n",
+                (unsigned long)g_usbd_diag_setup[busid],
+                (unsigned long)g_usbd_diag_setup_since_rst[busid],
+                c->setup.bmRequestType,
+                c->setup.bRequest,
+                c->setup.wValue,
+                c->setup.wIndex,
+                c->setup.wLength);
+
+    pos = g_usbd_setup_ring_pos[busid];
+    for (i = 0; i < USBD_SETUP_RING; i++) {
+        uint8_t idx = (uint8_t)((pos + i) % USBD_SETUP_RING);
+        struct usb_setup_packet *s = &g_usbd_setup_ring[busid][idx];
+        USB_LOG_ERR("[usbd] setup_ring[%u] %02x/%02x/%04x/%04x/%04x\r\n",
+                    (unsigned)i,
+                    s->bmRequestType,
+                    s->bRequest,
+                    s->wValue,
+                    s->wIndex,
+                    s->wLength);
+    }
+
+    usbd_dwc2_diag_dump(busid);
 }
 
 #ifdef CONFIG_USBDEV_EP0_THREAD
@@ -1353,11 +1542,13 @@ int usbd_initialize(uint8_t busid, uintptr_t reg_base, void (*event_handler)(uin
     if (g_usbd_core[busid].usbd_ep0_mq == NULL) {
         return -USB_ERR_NOMEM;
     }
-    g_usbd_core[busid].usbd_ep0_thread = usb_osal_thread_create("usbd_ep0", CONFIG_USBDEV_EP0_STACKSIZE, CONFIG_USBDEV_EP0_PRIO, usbdev_ep0_thread, (void *)(uint32_t)busid);
+    g_usbd_core[busid].usbd_ep0_thread = usb_osal_thread_create(
+        "usbd_ep0", CONFIG_USBDEV_EP0_STACKSIZE, CONFIG_USBDEV_EP0_PRIO,
+        usbdev_ep0_thread, (void *)(uintptr_t)busid);
     if (g_usbd_core[busid].usbd_ep0_thread == NULL) {
         usb_osal_mq_delete(g_usbd_core[busid].usbd_ep0_mq);
+        g_usbd_core[busid].usbd_ep0_mq = NULL;
         return -USB_ERR_NOMEM;
-        }
     }
 #endif
 

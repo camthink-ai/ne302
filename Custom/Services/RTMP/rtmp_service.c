@@ -1137,13 +1137,18 @@ aicam_result_t rtmp_service_stop_stream(void)
             osSemaphoreRelease(g_rtmp_ctx.send_queue.sem_data);
         }
         
-        // Wait for task to exit (max 500ms)
-        for (int i = 0; i < 50; i++) {
+        // Wait for task to exit cooperatively (max 3000ms)
+        aicam_bool_t exited = AICAM_FALSE;
+        for (int i = 0; i < 300; i++) {
             osThreadState_t state = osThreadGetState(task);
-            if (state == osThreadTerminated || state == osThreadError) {
+            if (state == osThreadTerminated || state == osThreadInactive || state == osThreadError) {
+                exited = AICAM_TRUE;
                 break;
             }
             osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("RTMP send task did not exit within 3000ms, force-terminating");
         }
         osThreadTerminate(task);
         g_rtmp_ctx.send_task_handle = NULL;
@@ -1377,6 +1382,7 @@ aicam_bool_t rtmp_service_is_running(void)
 
 /* ==================== CLI Commands ==================== */
 
+#if ENABLE_DEBUG_CLI
 static int rtmp_status_cmd(int argc, char *argv[])
 {
     (void)argc;
@@ -1453,8 +1459,6 @@ static int rtmp_set_url_cmd(int argc, char *argv[])
     return 0;
 }
 
-#include "debug.h"
-
 static debug_cmd_reg_t rtmp_cmd_table[] = {
     {"rtmp_status", "Show RTMP service status", rtmp_status_cmd},
     {"rtmp_go", "Start RTMP stream: rtmp_go [url] [key]", rtmp_start_cmd},
@@ -1468,4 +1472,7 @@ void rtmp_cmd_register(void)
                            sizeof(rtmp_cmd_table) / sizeof(rtmp_cmd_table[0]));
     LOG_SVC_INFO("RTMP CLI commands registered (Video Hub mode)");
 }
+#else
+void rtmp_cmd_register(void) {}
+#endif /* ENABLE_DEBUG_CLI */
 

@@ -12,7 +12,6 @@
 #include "debug.h"
 #include "generic_file.h"
 #include "drtc.h"
-#include "generic_ymodem.h"
 #include "storage.h"
 #include "common_utils.h"
 #include "cmsis_os2.h"
@@ -65,12 +64,6 @@ const osThreadAttr_t debug_task_attributes = {
     .stack_size = sizeof(debug_tread_stack),
 };
 
-const osThreadAttr_t ymodem_task_attributes = {
-    .name = "ymodemTask",
-    .priority = (osPriority_t) osPriorityHigh,
-    .stack_size = 4 * 1024
-};
-
 /* ==================== Async Log Writer ==================== *
  * log_message() (under log_mutex) enqueues formatted lines here; a low-
  * priority drain task persists them via log_file_flush_line() (which takes
@@ -109,7 +102,6 @@ static aicam_result_t debug_load_config(void);
 static aicam_result_t debug_init_logging(void);
 static aicam_result_t debug_init_uart(void);
 static aicam_result_t debug_init_cmdline(void);
-static aicam_result_t debug_init_ymodem(void);
 static void debug_uart_output(char c);
 static void debug_uart_output_str(const char* str);
 static void debug_lock(void);
@@ -141,62 +133,6 @@ static void debug_log_drain_ring(void);
 static void driver_cmd_register_all(void);
 
 /* ==================== Built-in Command Implementations ==================== */
-
-int debug_cmd_sysinfo(int argc, char* argv[])
-{
-    printf("=== AICAM System Information ===\r\n");
-    printf("Device Name: %s\r\n", "AICAM-Camera");  // TODO: Get from config
-    printf("Hardware Version: %s\r\n", "1.0");
-    printf("Software Version: %s\r\n", "1.0.0");
-    printf("Build Date: %s %s\r\n", __DATE__, __TIME__);
-    printf("System Uptime: %llu seconds\r\n", g_debug_ctx.stats.uptime_seconds);
-    printf("Debug Mode: %s\r\n", 
-           g_debug_ctx.current_mode == DEBUG_MODE_COMMAND ? "Command" :
-           g_debug_ctx.current_mode == DEBUG_MODE_YMODEM ? "YModem" : "Disabled");
-    return 0;
-}
-
-int debug_cmd_config(int argc, char* argv[])
-{
-    if (argc < 2) {
-        printf("Usage: config <get|set|save|load|reset>\r\n");
-        return -1;
-    }
-    
-    if (strcmp(argv[1], "get") == 0) {
-        printf("=== Debug Configuration ===\r\n");
-        printf("Console Log Level: %s\r\n", log_level_to_string(g_debug_ctx.config.console_level));
-        printf("File Log Level: %s\r\n", log_level_to_string(g_debug_ctx.config.file_level));
-        printf("Log File Size: %u KB\r\n", (unsigned int)g_debug_ctx.config.log_file_size / 1024);
-        printf("Log Rotation Count: %u\r\n", g_debug_ctx.config.log_rotation_count);
-        printf("UART Echo: %s\r\n", g_debug_ctx.config.uart_echo_enable ? "Enabled" : "Disabled");
-        printf("Timestamp: %s\r\n", g_debug_ctx.config.timestamp_enable ? "Enabled" : "Disabled");
-    } else if (strcmp(argv[1], "save") == 0) {
-        // TODO: Save current config to JSON config manager
-        printf("Configuration saved\r\n");
-    } else if (strcmp(argv[1], "load") == 0) {
-        if (debug_load_config() == AICAM_OK) {
-            printf("Configuration loaded\r\n");
-        } else {
-            printf("Failed to load configuration\r\n");
-        }
-    } else if (strcmp(argv[1], "reset") == 0) {
-        // Reset to default configuration
-        json_config_reset_to_default(NULL);
-        g_debug_ctx.config.console_level = LOG_LEVEL_INFO;
-        g_debug_ctx.config.file_level = LOG_LEVEL_DEBUG;
-        g_debug_ctx.config.log_file_size = DEBUG_DEFAULT_LOG_FILE_SIZE;
-        g_debug_ctx.config.log_rotation_count = DEBUG_DEFAULT_LOG_FILE_COUNT;
-        g_debug_ctx.config.uart_echo_enable = AICAM_TRUE;
-        g_debug_ctx.config.timestamp_enable = AICAM_TRUE;
-        printf("Configuration reset to defaults\r\n");
-    } else {
-        printf("Invalid config command\r\n");
-        return -1;
-    }
-    
-    return 0;
-}
 
 int debug_cmd_loglevel(int argc, char* argv[])
 {
@@ -233,49 +169,6 @@ int debug_cmd_loglevel(int argc, char* argv[])
     return 0;
 }
 
-int debug_cmd_meminfo(int argc, char* argv[])
-{
-    printf("=== Memory Information ===\r\n");
-    // TODO: Add more memory statistics if available
-    return 0;
-}
-
-int debug_cmd_tasks(int argc, char* argv[])
-{
-    printf("=== Task Information ===\r\n");
-    // TODO: Implement task list display using FreeRTOS APIs
-    printf("Task list not implemented yet\r\n");
-    return 0;
-}
-
-int debug_cmd_devices(int argc, char* argv[])
-{
-    printf("=== Device List ===\r\n");
-    // TODO: Implement device list using device manager
-    printf("Device list not implemented yet\r\n");
-    return 0;
-}
-
-int debug_cmd_ymodem(int argc, char* argv[])
-{
-    if (argc < 2) {
-        printf("Usage: ymodem <send|receive> [filename]\r\n");
-        return -1;
-    }
-    
-    if (strcmp(argv[1], "receive") == 0) {
-        printf("Starting YModem receive mode...\r\n");
-        debug_set_mode(DEBUG_MODE_YMODEM);
-        return 0;
-    } else if (strcmp(argv[1], "send") == 0 && argc > 2) {
-        printf("YModem send not implemented yet\r\n");
-        return -1;
-    } else {
-        printf("Invalid ymodem command\r\n");
-        return -1;
-    }
-}
-
 int debug_cmd_reset(int argc, char* argv[])
 {
     printf("System reset in 3 seconds...\r\n");
@@ -292,13 +185,7 @@ int debug_cmd_reset(int argc, char* argv[])
 
 // Built-in command table
 static debug_cmd_reg_t builtin_commands[] = {
-    {"sysinfo",     "Display system information",      debug_cmd_sysinfo},
-    {"config",      "Configuration management",        debug_cmd_config},
-    {"loglevel",    "Set log levels",                  debug_cmd_loglevel},
-    {"meminfo",     "Display memory information",      debug_cmd_meminfo},
-    {"tasks",       "List running tasks",              debug_cmd_tasks},
-    {"devices",     "List registered devices",         debug_cmd_devices},
-    {"ymodem",      "YModem file transfer",            debug_cmd_ymodem},
+    {"loglevel",    "Get/set log levels",              debug_cmd_loglevel},
     {"reset",       "System reset",                    debug_cmd_reset},
 };
 
@@ -367,13 +254,6 @@ aicam_result_t debug_system_init(void)
         return result;
     }
     
-    // printf("[DEBUG] Initializing YModem...\r\n");
-    result = debug_init_ymodem();
-    if (result != AICAM_OK) {
-        LOG_CORE_ERROR("Failed to initialize YModem");
-        return result;
-    }
-    
     // Create tasks
     // printf("[DEBUG] Creating debug tasks...\r\n");
     g_debug_ctx.debug_task = osThreadNew(debug_task_function, NULL, &debug_task_attributes);
@@ -425,11 +305,6 @@ aicam_result_t debug_system_deinit(void)
     if (g_debug_ctx.debug_task) {
         osThreadTerminate(g_debug_ctx.debug_task);
         g_debug_ctx.debug_task = NULL;
-    }
-    
-    if (g_debug_ctx.ymodem_task) {
-        osThreadTerminate(g_debug_ctx.ymodem_task);
-        g_debug_ctx.ymodem_task = NULL;
     }
 
     // Stop async log writer and flush any remaining lines.
@@ -583,12 +458,6 @@ void debug_IRQHandler(UART_HandleTypeDef *huart)
             // continue receive next char
             HAL_UART_Receive_IT(&H_UART, &g_debug_ctx.uart_rx_byte, 1);
         }
-        // if ymodem mode, add ymodem processing logic here
-        else if (g_debug_ctx.current_mode == DEBUG_MODE_YMODEM) {
-            // TODO: Handle YModem data reception
-            // continue receive
-            HAL_UART_Receive_IT(&H_UART, &g_debug_ctx.uart_rx_byte, 1);
-        }
     }
 }
 
@@ -637,10 +506,6 @@ static aicam_result_t debug_uart_mode_switch(debug_mode_e mode)
         HAL_UART_AbortReceive_IT(&H_UART);
         printf("[DEBUG] Command mode stopped\r\n");
     }
-    else if (g_debug_ctx.current_mode == DEBUG_MODE_YMODEM) {
-        HAL_UART_AbortReceive_IT(&H_UART);
-        printf("[DEBUG] YModem mode stopped\r\n");
-    }
     
     // Start new mode
     g_debug_ctx.current_mode = mode;
@@ -649,13 +514,6 @@ static aicam_result_t debug_uart_mode_switch(debug_mode_e mode)
         // start command mode uart receive
         HAL_UART_Receive_IT(&H_UART, &g_debug_ctx.uart_rx_byte, 1);
         printf("[DEBUG] Command mode started\r\n");
-    }
-    else if (mode == DEBUG_MODE_YMODEM) {
-        // start ymodem mode uart receive
-        HAL_UART_Receive_IT(&H_UART, &g_debug_ctx.uart_rx_byte, 1);
-        printf("[DEBUG] YModem mode started\r\n");
-        // notify ymodem task to start work
-        osSemaphoreRelease(g_debug_ctx.semaphore);
     }
     else if (mode == DEBUG_MODE_DISABLED) {
         printf("[DEBUG] Debug mode disabled\r\n");
@@ -808,11 +666,8 @@ static aicam_result_t debug_init_cmdline(void)
     return AICAM_OK;
 }
 
-static aicam_result_t debug_init_ymodem(void)
-{
-    // TODO: Initialize YModem if available
-    return AICAM_OK;
-}
+/* USB CDC-ACM console tee (weak no-op defined in Gcc/Src/console.c). */
+extern void usb_console_output_hook(const char *data, int len);
 
 /* USB CDC-ACM console tee (weak no-op defined in Gcc/Src/console.c). */
 extern void usb_console_output_hook(const char *data, int len);

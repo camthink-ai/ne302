@@ -113,6 +113,11 @@ int64_t http_client_get_content_length(http_client_handle_t client);
 bool http_client_is_chunked(http_client_handle_t client);
 
 /**
+ * @brief Get Location header from redirect response (NULL if absent). Valid after perform().
+ */
+const char *http_client_get_location(http_client_handle_t client);
+
+/**
  * @brief Read response body (after perform).
  * @param client Client handle
  * @param buffer Output buffer

@@ -13,6 +13,7 @@
 
 - [拍照上传流程](/zh/photo-capture-upload-flow) — 按键/唤醒拍照与 MQTT 上传的完整链路
 - [视频流中台升级设计](/zh/design/VIDEO_STREAM_HUB_UPGRADE)
+- [蓝牙配网服务](/zh/design/ble-ct-prov-server) — 蓝牙上的 CT-Prov/1：配网窗口、配对、上限、与协议文档的出入
 
 ## 文档维护与同步机制
 

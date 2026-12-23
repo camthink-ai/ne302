@@ -70,7 +70,9 @@ extern "C" {
 #define HAL_RIF_MODULE_ENABLED
 #define HAL_RNG_MODULE_ENABLED
 #define HAL_RTC_MODULE_ENABLED
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
 #define HAL_SAI_MODULE_ENABLED
+#endif
 #define HAL_SD_MODULE_ENABLED
 /*#define HAL_SDIO_MODULE_ENABLED   */
 /*#define HAL_SDRAM_MODULE_ENABLED   */
@@ -316,10 +318,6 @@ extern "C" {
 #include "stm32n6xx_hal_gfxtim.h"
 #endif /* HAL_GFXTIM_MODULE_ENABLED */
 
-#ifdef HAL_GPIO_MODULE_ENABLED
-#include "stm32n6xx_hal_gpio.h"
-#endif /* HAL_GPIO_MODULE_ENABLED */
-
 #ifdef HAL_GPU2D_MODULE_ENABLED
 #include "stm32n6xx_hal_gpu2d.h"
 #endif /* HAL_GPU2D_MODULE_ENABLED */
@@ -391,10 +389,6 @@ extern "C" {
 #ifdef HAL_NOR_MODULE_ENABLED
 #include "stm32n6xx_hal_nor.h"
 #endif /* HAL_NOR_MODULE_ENABLED */
-
-#ifdef HAL_NAND_MODULE_ENABLED
-#include "stm32n6xx_hal_nand.h"
-#endif /* HAL_NAND_MODULE_ENABLED */
 
 #ifdef HAL_PCD_MODULE_ENABLED
 #include "stm32n6xx_hal_pcd.h"

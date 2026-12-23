@@ -45,6 +45,11 @@ static ALIGN_32 IN_PSRAM uint8_t usb_cherry_osal_pool[USB_CHERRY_OSAL_POOL_SIZE]
 static uint8_t usb_cherry_osal_inited;
 static uint8_t usb_cherry_host_inited;
 
+#ifndef USB_HOST_VERBOSE
+#define USB_HOST_VERBOSE 0
+#endif
+
+#if USB_HOST_VERBOSE
 static const char *usb_cherry_event_name(uint8_t event)
 {
     switch (event) {
@@ -63,13 +68,22 @@ static const char *usb_cherry_event_name(uint8_t event)
         default: return "unknown";
     }
 }
+#endif
 
 static void usb_cherry_default_event_handler(uint8_t busid, uint8_t hub_index,
                                              uint8_t hub_port, uint8_t intf,
                                              uint8_t event)
 {
+#if USB_HOST_VERBOSE
     printf("[USB] bus%u hub%u port%u intf%u: %s\r\n",
            busid, hub_index, hub_port, intf, usb_cherry_event_name(event));
+#else
+    (void)busid;
+    (void)hub_index;
+    (void)hub_port;
+    (void)intf;
+    (void)event;
+#endif
 }
 
 static usbh_event_handler_t usb_cherry_dispatch_event;

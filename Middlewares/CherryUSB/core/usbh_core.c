@@ -295,7 +295,8 @@ static int parse_config_descriptor(struct usbh_hubport *hport, struct usb_config
         }
 
         if (desc_len != length) {
-            USB_LOG_ERR("Config descriptor length mismatch, expect %d, actual %d\r\n", length, desc_len);
+            USB_LOG_ERR("Config descriptor length mismatch, expect %d, actual %d\r\n",
+                        (int)length, (int)desc_len);
             return -USB_ERR_INVAL;
         }
     }
@@ -433,11 +434,12 @@ int usbh_enumerate(struct usbh_hubport *hport)
 
     parse_device_descriptor(hport, (struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid], USB_SIZEOF_DEVICE_DESC);
     USB_LOG_INFO("New device found,idVendor:%04x,idProduct:%04x,bcdDevice:%04x\r\n",
-                 ((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->idVendor,
-                 ((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->idProduct,
-                 ((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->bcdDevice);
+                 (unsigned int)((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->idVendor,
+                 (unsigned int)((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->idProduct,
+                 (unsigned int)((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->bcdDevice);
 
-    USB_LOG_INFO("The device has %d bNumConfigurations\r\n", ((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->bNumConfigurations);
+    USB_LOG_INFO("The device has %d bNumConfigurations\r\n",
+                 (int)((struct usb_device_descriptor *)ep0_request_buffer[hport->bus->busid])->bNumConfigurations);
 
     config_index = usbh_get_hport_active_config_index(hport);
     USB_LOG_DBG("The device selects config %d\r\n", config_index);

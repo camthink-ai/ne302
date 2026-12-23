@@ -24,6 +24,14 @@ void usbd_rndis_data_recv_done(uint32_t len);
 void usbd_rndis_data_send_done(uint32_t len);
 int usbd_rndis_start_write(uint8_t *buf, uint32_t len);
 int usbd_rndis_start_read(uint8_t *buf, uint32_t len);
+/** Nonzero while a received frame is waiting for usbd_rndis_eth_rx(). */
+int usbd_rndis_rx_pending(void);
+/** Nonzero while a bulk-IN transfer is owned by the class. */
+int usbd_rndis_tx_pending(void);
+/** Drop a TX that the controller is no longer running (lost completion). */
+void usbd_rndis_tx_abort(void);
+/** Arm the RNDIS OUT read if the class is idle. */
+void usbd_rndis_kick_rx(void);
 
 #ifdef CONFIG_USBDEV_RNDIS_USING_LWIP
 struct pbuf *usbd_rndis_eth_rx(void);

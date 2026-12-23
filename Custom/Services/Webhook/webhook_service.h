@@ -52,6 +52,11 @@ aicam_result_t webhook_service_test_push(void);
  */
 aicam_result_t webhook_service_wait_pending(uint32_t timeout_ms);
 
+/**
+ * @brief Return the built-in PEM CA root bundle (ISRG X1 / GlobalSign R3 / DigiCert G2).
+ */
+const char *webhook_service_get_builtin_ca_bundle(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -125,6 +125,17 @@ auth_result_t auth_mgr_change_password(const char *password);
  */
 auth_result_t auth_mgr_get_password(char *password_buffer, size_t buffer_size);
 
+/**
+ * @brief Apply updated auth settings (password and session timeout) live in memory
+ * @param admin_password New admin password (NULL or empty to keep current)
+ * @param session_timeout_ms Session timeout in milliseconds
+ * @param enable_session_timeout Enable session timeout
+ * @return auth_result_t Operation result
+ */
+auth_result_t auth_mgr_apply_config(const char *admin_password,
+                                    uint32_t session_timeout_ms,
+                                    aicam_bool_t enable_session_timeout);
+
 /* ==================== Utility Functions ==================== */
 
 /**

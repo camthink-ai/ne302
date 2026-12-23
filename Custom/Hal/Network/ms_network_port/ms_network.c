@@ -495,8 +495,17 @@ int ms_network_recv(ms_network_handle_t network, uint8_t *buf, uint32_t len, uin
 
     // LOG_DRV_DEBUG("ms_network_recv timeout = %d / %d.", timeout_ms, network->timeout_ms);
     if (network->tls_enable_flag) {
-        ret = mbedtls_ssl_read(&network->ssl, buf, rlen);
-        if (ret < NET_ERR_UNKNOWN) {
+        do {
+            ret = mbedtls_ssl_read(&network->ssl, buf, rlen);
+        } while (ret == MBEDTLS_ERR_SSL_WANT_READ ||
+                 ret == MBEDTLS_ERR_SSL_WANT_WRITE
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+                 || ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+#endif
+        );
+        if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+            ret = 0;
+        } else if (ret < NET_ERR_UNKNOWN) {
             LOG_DRV_ERROR("TLS read failed(ret = -0x%x).", -ret);
             ret = NET_ERR_TLS;
         }

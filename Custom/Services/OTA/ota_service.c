@@ -11,6 +11,7 @@
 #include "ota_header.h"
 #include "storage.h"
 #include "version.h"
+#include "device_service.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -24,6 +25,17 @@ typedef struct {
 } ota_service_context_t;
 
 static ota_service_context_t g_ota_service = {0};
+static volatile aicam_bool_t s_ota_upload_in_progress = AICAM_FALSE;
+
+aicam_bool_t ota_is_upload_in_progress(void)
+{
+    return s_ota_upload_in_progress;
+}
+
+void ota_set_upload_in_progress(aicam_bool_t in_progress)
+{
+    s_ota_upload_in_progress = in_progress;
+}
 
 /* ==================== OTA Interface Wrappers ==================== */
 
@@ -191,15 +203,54 @@ const char* ota_get_validation_result_string(ota_validation_result_t result)
             return "Invalid digital signature";
         case OTA_VALIDATION_ERROR_HARDWARE_INCOMPATIBLE:
             return "Hardware incompatible";
+        case OTA_VALIDATION_ERROR_INSUFFICIENT_POWER:
+            return "Insufficient battery for OTA";
         default:
             return "Unknown validation error";
     }
+}
+
+/**
+ * Live power gate before any flash erase/write.
+ * full-power / unknown ("-") allowed; battery below threshold rejected.
+ */
+ota_validation_result_t ota_validate_power_for_upgrade(void)
+{
+    device_info_config_t info;
+    memset(&info, 0, sizeof(info));
+
+    if (device_service_get_cached_info(&info) != AICAM_OK) {
+        /* Cannot sample power — do not block OTA on transient service issues. */
+        LOG_SVC_WARN("OTA power check: device info unavailable, allowing");
+        return OTA_VALIDATION_OK;
+    }
+
+    LOG_SVC_INFO("OTA power check: supply=%s battery=%.0f%%",
+                 info.power_supply_type[0] ? info.power_supply_type : "?",
+                 (double)info.battery_percent);
+
+    if (strcmp(info.power_supply_type, "battery") != 0) {
+        return OTA_VALIDATION_OK;
+    }
+
+    if (info.battery_percent < (float)OTA_MIN_BATTERY_PERCENT_FOR_UPGRADE) {
+        LOG_SVC_ERROR("OTA rejected: battery %.0f%% < %u%% (risk of power loss mid-flash)",
+                      (double)info.battery_percent,
+                      (unsigned)OTA_MIN_BATTERY_PERCENT_FOR_UPGRADE);
+        return OTA_VALIDATION_ERROR_INSUFFICIENT_POWER;
+    }
+    return OTA_VALIDATION_OK;
 }
 
 ota_validation_result_t ota_validate_system_state(FirmwareType fw_type)
 {
     if (fw_type >= FIRMWARE_TYPE_COUNT) {
         return OTA_VALIDATION_ERROR_INVALID_PARAMS;
+    }
+
+    ota_validation_result_t power_res = ota_validate_power_for_upgrade();
+    if (power_res != OTA_VALIDATION_OK) {
+        return power_res;
     }
     
     SystemState *state = get_system_state();

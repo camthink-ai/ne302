@@ -9,6 +9,7 @@
 
 
 #define PWR_SENSOR_NAME         "sensor"
+#define PWR_IRCUT_NAME          "ircut"
 #define PWR_BAT_DET_NAME        "bat_det"
 #define PWR_CODEC_NAME          "codec"
 #define PWR_PIR_NAME            "pir"

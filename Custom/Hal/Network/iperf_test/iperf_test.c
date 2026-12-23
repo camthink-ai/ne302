@@ -14,8 +14,6 @@
 #include "iperf_test.h"
 #include "mem.h"
 
-#include "lwip/apps/lwiperf.h"
-
 // #define IPERF_PORT          5001
 // #define IPERF_BUFSZ         (256 * 1024)
 

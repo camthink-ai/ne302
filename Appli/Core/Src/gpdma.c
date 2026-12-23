@@ -51,11 +51,13 @@ void MX_GPDMA1_Init(void)
     HAL_NVIC_SetPriority(GPDMA1_Channel4_IRQn, 7, 0);
     HAL_NVIC_EnableIRQ(GPDMA1_Channel4_IRQn);
 
+#if defined(NETIF_WIFI_HALOW_IS_ENABLE) && !NETIF_WIFI_HALOW_IS_ENABLE
     // SAI1
     HAL_NVIC_SetPriority(GPDMA1_Channel5_IRQn, 7, 0);
     HAL_NVIC_EnableIRQ(GPDMA1_Channel5_IRQn);
     HAL_NVIC_SetPriority(GPDMA1_Channel6_IRQn, 7, 0);
     HAL_NVIC_EnableIRQ(GPDMA1_Channel6_IRQn);
+#endif
 
     // SPI4 (unused: SPI4 DMA moved back to HPDMA1 Ch2/3 - see spi.c)
     // HAL_NVIC_SetPriority(GPDMA1_Channel8_IRQn, 6, 0);

@@ -202,6 +202,7 @@ function miscSidebar(lang: 'en' | 'zh') {
         { text: zh ? 'PoE Network API' : 'PoE Network API', link: p('/api/PoE_Network_API') },
         { text: zh ? 'PIR Sensor API' : 'PIR Sensor API', link: p('/api/PIR_SENSOR_API') },
         { text: zh ? '视频流中台升级设计' : 'Video Stream Hub Design', link: p('/design/VIDEO_STREAM_HUB_UPGRADE') },
+        { text: zh ? '蓝牙配网服务' : 'BLE Provisioning Server', link: p('/design/ble-ct-prov-server') },
       ],
     },
   ]

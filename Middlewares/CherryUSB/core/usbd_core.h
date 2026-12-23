@@ -110,6 +110,19 @@ bool usb_device_is_suspend(uint8_t busid);
 int usbd_send_remote_wakeup(uint8_t busid);
 uint8_t usbd_get_ep0_next_state(uint8_t busid);
 
+/**
+ * @brief Dump usbd_core EP0/setup state + DWC2 registers (thread context).
+ * @details Call when sticky cfg:0 is detected; do not call from IRQ.
+ */
+void usbd_diag_dump(uint8_t busid);
+
+/**
+ * @brief Nonzero when the host has assigned a device address (mid-enum).
+ * @details Does not consider SETUP count — descriptor-fail reset loops
+ *          still send SETUPs and must remain dump-eligible.
+ */
+int usbd_diag_enum_active(uint8_t busid);
+
 int usbd_initialize(uint8_t busid, uintptr_t reg_base, usbd_event_handler_t event_handler);
 int usbd_deinitialize(uint8_t busid);
 

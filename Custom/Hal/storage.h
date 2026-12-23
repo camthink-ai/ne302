@@ -61,7 +61,7 @@ typedef struct {
     bool mounted;
     uint32_t total_KBytes;
     uint32_t free_KBytes;
-    char fs_type[8]; // "littlefs"
+    char fs_type[12]; // "littlefs"
 } storage_disk_info_t;
 
 typedef struct {

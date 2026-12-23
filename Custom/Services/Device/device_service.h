@@ -63,6 +63,7 @@ typedef enum {
     SYSTEM_INDICATOR_RUNNING_AP_OFF,         // Slow blink 1Hz - system running, AP closed
     SYSTEM_INDICATOR_RUNNING_AP_ON,          // LED solid on - system running, AP open
     SYSTEM_INDICATOR_FACTORY_RESET,          // Fast blink 5Hz - factory reset in progress
+    SYSTEM_INDICATOR_BLE_PROVISIONING,       // 2Hz blink - BLE provisioning window open
     SYSTEM_INDICATOR_MAX
 } system_indicator_state_t;
 
@@ -284,6 +285,87 @@ aicam_result_t device_service_light_blink(uint32_t blink_times, uint32_t interva
  */
 aicam_result_t device_service_get_ambient_light_level(uint32_t *light_level);
 
+/* ==================== Day/Night Interface (IR board) ==================== */
+
+/** Day/Night control mode (whether switching is manual or auto-driven). */
+typedef enum {
+    DAY_NIGHT_CONTROL_MANUAL = 0,
+    DAY_NIGHT_CONTROL_AUTO   = 1,
+} day_night_control_t;
+
+/** Day/Night runtime status (reported to Web; configured=false on standard boards). */
+typedef struct {
+    aicam_bool_t configured;            // IR board with night-capable sensor (OS04C10)
+    uint32_t mode;                       // configured mode: IMAGE_ISP_MODE_DAY (day outdoor) / INDOOR (day indoor) / NIGHT / AUTO
+    day_night_control_t control;         // manual / auto
+    day_night_source_t source;           // active judgment source (when auto)
+    uint32_t effective_mode;             // currently applied mode: DAY/NIGHT
+    uint8_t day_scene;                   // daytime IQ scene: IMAGE_ISP_MODE_OUTDOOR / INDOOR
+    aicam_bool_t ir_on;                   // IR light power state
+    uint8_t ir_brightness;                // IR light intensity (0-100)
+    uint8_t ircut_mode;                   // IR-CUT: 0=day/color, 1=night/IR
+    /* ISP statistics metrics (valid when metrics_valid) */
+    aicam_bool_t metrics_valid;
+    uint32_t lux;
+    uint32_t lux_ema;
+    uint8_t avg_l;
+    uint8_t avg_l_ema;
+    uint32_t exposure_us;
+    uint32_t gain_mdb;
+    uint8_t light_sensor_percent;        // 0-100 from ambient light sensor (when available)
+} day_night_status_t;
+
+/**
+ * @brief Get day/night configuration (readable on all boards).
+ */
+aicam_result_t device_service_day_night_get_config(day_night_config_t *config);
+
+/**
+ * @brief Set day/night configuration (IR board only; NOT_SUPPORTED otherwise).
+ *        A change of day_scene (the daytime IQ scene) takes effect at once:
+ *        a manual day mode follows it, AUTO swaps the profile while in daytime.
+ */
+aicam_result_t device_service_day_night_set_config(const day_night_config_t *config);
+
+/**
+ * @brief Get day/night runtime status (configured=false on standard boards).
+ */
+aicam_result_t device_service_day_night_get_status(day_night_status_t *status);
+
+/**
+ * @brief Set the active day/night mode (IMAGE_ISP_MODE_OUTDOOR = day outdoor,
+ *        INDOOR = day indoor, NIGHT, AUTO), applied in real time. Helper for
+ *        image_config.isp_mode changes; IR board only. A manual day mode also
+ *        becomes the daytime scene (day_night_config_t.day_scene).
+ */
+aicam_result_t device_service_day_night_set_mode(uint32_t isp_mode);
+
+/**
+ * @brief Query whether the IR light should be on for capture and at what brightness.
+ *        Used by capture/fast-capture paths (IR boards).
+ */
+void device_service_day_night_capture_light(aicam_bool_t *on, uint8_t *brightness);
+
+/**
+ * @brief Prepare day/night optics for a capture: evaluate the effective mode
+ *        (DAY/NIGHT; AUTO is evaluated against TIME/LIGHT_SENSOR when feasible),
+ *        switch IR-CUT accordingly, and report IR light on/off + brightness.
+ *        When device_service is running (capture paths in device_service.c), the
+ *        loaded config + task-maintained mode are used. In the sleep-wake fast
+ *        path the caller supplies the day/night config + isp_mode read from NVS
+ *        via quick_storage (no NVS read here). On standard boards this is a
+ *        short-circuit: returns DAY and never touches the light.
+ * @param fast_cfg Day/night config for the fast path (NULL when device_service is running).
+ * @param fast_isp_mode Configured ISP mode for the fast path (0 when device_service is running).
+ * @param on Output: TRUE if IR light should be on (night).
+ * @param brightness Output: IR light intensity (0-100).
+ * @return Effective mode (IMAGE_ISP_MODE_DAY / NIGHT).
+ */
+uint32_t device_service_day_night_capture_prepare(const day_night_config_t *fast_cfg,
+                                                   uint32_t fast_isp_mode,
+                                                   aicam_bool_t *on,
+                                                   uint8_t *brightness);
+
 /* ==================== Camera Interface ==================== */
 
 /**
@@ -414,10 +496,21 @@ aicam_result_t device_service_led_blink(uint32_t blink_times, uint32_t interval_
  *          - SYSTEM_INDICATOR_RUNNING_AP_OFF: Slow blink 1Hz (500ms interval)
  *          - SYSTEM_INDICATOR_RUNNING_AP_ON: LED solid on
  *          - SYSTEM_INDICATOR_FACTORY_RESET: Fast blink 5Hz (100ms interval)
+ *          - SYSTEM_INDICATOR_BLE_PROVISIONING: 2Hz blink (250ms interval)
  * @param state System indicator state
  * @return aicam_result_t Operation result
  */
 aicam_result_t device_service_set_indicator_state(system_indicator_state_t state);
+
+/**
+ * @brief Let BLE provisioning own the indicator while it is active
+ * @details While held, requests for the other running states are remembered
+ *          instead of applied and come back when the hold is released.
+ *          SLEEP and FACTORY_RESET always pass through.
+ * @param hold AICAM_TRUE to take the indicator, AICAM_FALSE to give it back
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t device_service_indicator_hold(aicam_bool_t hold);
 
 /**
  * @brief Get current system indicator LED state

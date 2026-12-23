@@ -30,6 +30,7 @@
 #include "lwip/err.h"
 #include "lwip/pbuf.h"
 #include "lwip/udp.h"
+#include "lwip/tcpip.h"
 #include "lwip/mem.h"
 #include "lwip/ip_addr.h"
 
@@ -766,6 +767,7 @@ void dhcps_start(struct netif *netif)
         s_lease_mutex = osMutexNew(NULL);
     }
 
+    LOCK_TCPIP_CORE();
     if (dhcps_pcb != NULL) {
         udp_remove(dhcps_pcb);
         dhcps_pcb = NULL;
@@ -773,6 +775,7 @@ void dhcps_start(struct netif *netif)
 
     dhcps_pcb = udp_new();
     if (dhcps_pcb == NULL) {
+        UNLOCK_TCPIP_CORE();
         DHCPS_INFO("start: udp_new failed\r\n");
         return;
     }
@@ -790,8 +793,21 @@ void dhcps_start(struct netif *netif)
 
     dhcps_pcb->netif_idx = netif->num + 1;
     ip_set_option(dhcps_pcb, SOF_BROADCAST);
-    udp_bind(dhcps_pcb, &netif->ip_addr, DHCPS_SERVER_PORT);
+    /* The USB RNDIS netif ("ud") runs its own DHCP server on the SAME IP
+     * and port (shared-subnet plan: one web address for hotspot + USB).
+     * udp_bind() rejects a duplicate IP:port unless BOTH pcbs set
+     * SOF_REUSEADDR — incoming traffic is then split by pcb->netif_idx. */
+    ip_set_option(dhcps_pcb, SOF_REUSEADDR);
+    err_t bind_err = udp_bind(dhcps_pcb, &netif->ip_addr, DHCPS_SERVER_PORT);
+    if (bind_err != ERR_OK) {
+        udp_remove(dhcps_pcb);
+        dhcps_pcb = NULL;
+        UNLOCK_TCPIP_CORE();
+        DHCPS_INFO("start: udp_bind failed (%d) — another DHCP server holds this IP:port\r\n", bind_err);
+        return;
+    }
     udp_recv(dhcps_pcb, handle_dhcp, NULL);
+    UNLOCK_TCPIP_CORE();
 
     DHCPS_INFO("started on %u.%u.%u.%u/%u.%u.%u.%u, pool .%u-.%u\r\n",
                (unsigned)ip4_addr1(&netif->ip_addr), (unsigned)ip4_addr2(&netif->ip_addr),
@@ -811,12 +827,14 @@ void dhcps_stop(struct netif *netif)
         return;
     }
 
+    LOCK_TCPIP_CORE();
     if (dhcps_pcb != NULL) {
         udp_disconnect(dhcps_pcb);
         udp_remove(dhcps_pcb);
         dhcps_pcb = NULL;
     }
     dhcps_netif = NULL;
+    UNLOCK_TCPIP_CORE();
 
     lease_lock();
     memset(dhcps_client, 0, sizeof(dhcps_client));

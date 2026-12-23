@@ -60,7 +60,8 @@ void usb_osal_thread_delete(usb_osal_thread_t thread)
 void usb_osal_thread_schedule_other(void)
 {
     TX_THREAD *current_thread = tx_thread_identify();
-    const UINT old_priority = current_thread->tx_thread_priority;
+    /* Not const: tx_thread_priority_change writes the previous priority back. */
+    UINT old_priority = current_thread->tx_thread_priority;
 
     tx_thread_priority_change(current_thread, TX_MAX_PRIORITIES - 1, &old_priority);
 
