@@ -415,6 +415,11 @@ aicam_result_t ai_pipeline_init(ai_service_config_t *config)
         return result;
     }
     
+    camera_config_t cam_cfg_pre;
+    aicam_bool_t cam_was_enabled =
+        (device_service_camera_get_config(&cam_cfg_pre) == AICAM_OK &&
+         cam_cfg_pre.enabled);
+
     // Create camera pipeline nodes
     ai_get_normal_config(config);
     result = ai_create_camera_pipeline_nodes(config);
@@ -463,6 +468,20 @@ aicam_result_t ai_pipeline_init(ai_service_config_t *config)
     
     g_ai_service.camera_pipeline_initialized = AICAM_TRUE;
     g_ai_service.ai_pipeline_initialized = AICAM_TRUE;
+
+    /* If the camera was already running before pipeline init and boot pipe1
+     * sync stopped it to push geometry, restart it so non-preview captures
+     * keep working while no video subscriber has started the pipelines yet. */
+    if (cam_was_enabled) {
+        camera_config_t cam_cfg_post;
+        if (device_service_camera_get_config(&cam_cfg_post) == AICAM_OK &&
+            !cam_cfg_post.enabled) {
+            aicam_result_t cam_ret = device_service_camera_start();
+            if (cam_ret != AICAM_OK) {
+                LOG_SVC_ERROR("Failed to restart camera after pipeline init: %d", cam_ret);
+            }
+        }
+    }
     
     LOG_SVC_INFO("AI pipelines initialized successfully");
     LOG_SVC_INFO("Camera Pipeline: Camera -> Encoder");
@@ -523,7 +542,7 @@ aicam_result_t ai_pipeline_start(void)
     }
 
     /* Start hardware encoder AFTER camera PIPE1 buffers are allocated so PIPE1
-     * always claims large contiguous spans in PSRAM first, and VENC follows. */
+     * always claims large contiguous spans in MEM_VIDEO first, and VENC follows. */
     if (g_ai_service.encoder_node) {
         aicam_result_t enc_result = video_encoder_node_start(g_ai_service.encoder_node);
         if (enc_result != AICAM_OK) {
@@ -619,7 +638,7 @@ aicam_result_t ai_pipeline_stop(void)
     }
 
     /* Release hardware H.264 VENC reference buffers once worker threads have
-     * drained, so VENC PSRAM is released while idle or reconfiguring. */
+     * drained, so MEM_VIDEO returns to 0 bytes while idle or reconfiguring. */
     if (g_ai_service.encoder_node) {
         (void)video_encoder_node_stop(g_ai_service.encoder_node);
     }
@@ -976,19 +995,31 @@ static aicam_result_t ai_create_camera_pipeline_nodes(const ai_service_config_t 
             pp.format = camera_config.format;
             pp.bpp = camera_config.bpp;
             pp.fps = camera_config.fps;
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
             pp.buffer_nb = 3;
+#else
+            pp.buffer_nb = (pp.width >= 1920 && pp.height >= 1080) ? 2 : 3;
+#endif
             int ret = device_ioctl(cam_dev, CAM_CMD_SET_PIPE1_PARAM,
                                    (uint8_t *)&pp, sizeof(pp));
-            LOG_SVC_INFO("Boot pipe1 sync to %ux%u: %d", (unsigned)pp.width, (unsigned)pp.height, ret);
+            LOG_SVC_INFO("Boot pipe1 sync to %ux%u (%dbuf): %d",
+                         (unsigned)pp.width, (unsigned)pp.height, pp.buffer_nb, ret);
         }
     } else if (cam_dev) {
-        /* Boot into PIPE2 mode: PIPE1 = 4MP capture pipe at FULL frame
-         * rate, same as the runtime apply path. */
+        /* Boot into PIPE2 mode: PIPE1 = 4MP capture pipe.
+         * On 32MB PSRAM, use 1-frame on-demand DCMIPP snapshot (0 B while
+         * previewing, 7.79 MiB single frame allocated only during capture). */
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
+        const int want_p1_bufs = 2;
+#else
+        const int want_p1_bufs = 1;
+#endif
         pipe_params_t cur;
         memset(&cur, 0, sizeof(cur));
         if (device_ioctl(cam_dev, CAM_CMD_GET_PIPE1_PARAM,
                          (uint8_t *)&cur, sizeof(cur)) == AICAM_OK &&
-            cur.width == PIPE2_CAPTURE_PIPE1_W && cur.height == PIPE2_CAPTURE_PIPE1_H) {
+            cur.width == PIPE2_CAPTURE_PIPE1_W && cur.height == PIPE2_CAPTURE_PIPE1_H &&
+            cur.buffer_nb == want_p1_bufs) {
             /* already the capture-pipe geometry (apply ran earlier) */
         } else {
             camera_state_t st;
@@ -1004,11 +1035,11 @@ static aicam_result_t ai_create_camera_pipeline_nodes(const ai_service_config_t 
             p1.format = DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1;
             p1.bpp = 2;
             p1.fps = 30;
-            p1.buffer_nb = 2;
+            p1.buffer_nb = want_p1_bufs;
             int ret = device_ioctl(cam_dev, CAM_CMD_SET_PIPE1_PARAM,
                                    (uint8_t *)&p1, sizeof(p1));
-            LOG_SVC_INFO("Boot pipe1 capture pipe %ux%u full-rate: %d",
-                         (unsigned)p1.width, (unsigned)p1.height, ret);
+            LOG_SVC_INFO("Boot pipe1 capture pipe %ux%u (%dbuf): %d",
+                         (unsigned)p1.width, (unsigned)p1.height, p1.buffer_nb, ret);
         }
     }
 
@@ -1681,13 +1712,17 @@ static aicam_result_t apply_stream_params_locked_ex(const video_stream_param_t *
 
     aicam_bool_t was_running = (g_ai_service.camera_pipeline_running ||
                                 g_ai_service.ai_pipeline_running);
+    camera_config_t cam_cfg_pre;
+    aicam_bool_t cam_was_enabled =
+        (device_service_camera_get_config(&cam_cfg_pre) == AICAM_OK &&
+         cam_cfg_pre.enabled);
 
     if (was_running) {
         ai_pipeline_stop();
     }
     /* Ensure hardware encoder is stopped BEFORE camera stop & set_config so
      * VENC reference buffers are released first (preventing video_encoder_node_set_config
-     * from restarting VENC ahead of PIPE1 allocation and avoiding PSRAM fragmentation). */
+     * from restarting VENC ahead of PIPE1 allocation and leaving MEM_VIDEO empty). */
     if (g_ai_service.encoder_node) {
         (void)video_encoder_node_stop(g_ai_service.encoder_node);
     }
@@ -1710,7 +1745,11 @@ static aicam_result_t apply_stream_params_locked_ex(const video_stream_param_t *
         p1.format = DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1;
         p1.bpp = 2;
         p1.fps = 30;
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
         p1.buffer_nb = 2;
+#else
+        p1.buffer_nb = 1; /* On-demand 4MP single-frame DCMIPP snapshot */
+#endif
         int ret = device_ioctl(cam_dev, CAM_CMD_SET_PIPE1_PARAM,
                                (uint8_t *)&p1, sizeof(p1));
         if (ret != AICAM_OK) {
@@ -1743,7 +1782,11 @@ static aicam_result_t apply_stream_params_locked_ex(const video_stream_param_t *
             pp.format = fmt;
             pp.bpp = bpp;
             pp.fps = 30;
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
             pp.buffer_nb = 3;
+#else
+            pp.buffer_nb = (w >= 1920 && h >= 1080) ? 2 : 3;
+#endif
             int ret = device_ioctl(cam_dev, CAM_CMD_SET_PIPE1_PARAM,
                                    (uint8_t *)&pp, sizeof(pp));
             if (ret != AICAM_OK) {
@@ -1903,6 +1946,29 @@ static aicam_result_t apply_stream_params_locked_ex(const video_stream_param_t *
                 (void)apply_stream_params_locked_ex(&prev_vs, AICAM_FALSE, AICAM_TRUE);
             }
             return result;
+        }
+    } else if (cam_was_enabled) {
+        /* Camera was running for non-preview consumers (scheduled/remote/web
+         * captures, ISP AE/AWB) while no video stream subscriber was active.
+         * Restart the camera with the new pipe geometry while leaving VENC and
+         * the preview pipelines stopped until a subscriber connects. */
+        aicam_result_t cam_ret = device_service_camera_start();
+        if (cam_ret != AICAM_OK) {
+            LOG_SVC_ERROR("Failed to restart camera after stream param change: %d", cam_ret);
+            (void)device_service_camera_stop();
+            if (allow_rollback && has_prev &&
+                (prev_vs.resolution != vs.resolution ||
+                 prev_vs.bitrate_kbps != vs.bitrate_kbps ||
+                 prev_vs.gop_sec != vs.gop_sec)) {
+                LOG_SVC_WARN("Rolling back stream params to previous res=%u bitrate=%u gop=%u",
+                             (unsigned)prev_vs.resolution,
+                             (unsigned)prev_vs.bitrate_kbps,
+                             (unsigned)prev_vs.gop_sec);
+                if (apply_stream_params_locked_ex(&prev_vs, AICAM_FALSE, AICAM_FALSE) == AICAM_OK) {
+                    (void)device_service_camera_start();
+                }
+            }
+            return cam_ret;
         }
     }
 
@@ -3203,8 +3269,13 @@ aicam_result_t ai_color_convert(const uint8_t *src_data,
     
     uint32_t dst_size_tmp = src_width * src_height * dst_bpp;
     
-    // Allocate destination buffer
+    // Allocate destination buffer (fall back to idle MEM_VIDEO if MEM_LARGE is tight)
     uint8_t *converted_data = buffer_malloc_aligned(dst_size_tmp, 32);
+#if MEM_VIDEO_SIZE > 0
+    if (!converted_data) {
+        converted_data = hal_mem_alloc_aligned(dst_size_tmp, 32, MEM_VIDEO);
+    }
+#endif
     if (!converted_data) {
         LOG_SVC_ERROR("Failed to allocate color convert buffer");
         return AICAM_ERROR_NO_MEMORY;

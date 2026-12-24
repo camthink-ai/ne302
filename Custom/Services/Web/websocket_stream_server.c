@@ -612,7 +612,13 @@ static void ws_stream_server_task(void *argument) {
  * the copy can no longer be overwritten by the encoder.
  * Overflow policy: drop new frames and resume at the next keyframe so P
  * chains stay decodable (drops counted). */
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
 #define WS_FIFO_SLOTS      5
+#else
+/* 32MB PSRAM: 3x 128 KB (384 KB) still buffers 100-200 ms with anti-tearing +
+ * oversize-heap fallback, returning 256 KB to MEM_LARGE. */
+#define WS_FIFO_SLOTS      3
+#endif
 #define WS_FIFO_SLOT_SIZE  (128u * 1024u)
 /* Cap a client's unsent outbound buffer: bounded worst-case for a dead
  * connection, while allowing one full max-size frame to queue for a slow

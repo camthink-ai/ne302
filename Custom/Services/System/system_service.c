@@ -3625,8 +3625,8 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
         return AICAM_ERROR_BUSY;
     }
 
-    if (ota_is_upload_in_progress()) {
-        LOG_SVC_WARN("Capture rejected: OTA upgrade in progress");
+    if (ota_is_upload_in_progress() || ai_pipeline_is_reconfiguring()) {
+        LOG_SVC_WARN("Capture rejected: OTA or pipeline reconfig in progress");
         return AICAM_ERROR_BUSY;
     }
 
@@ -3872,8 +3872,8 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     if (ai_filtered_out) {
         *ai_filtered_out = AICAM_FALSE;
     }
-    if (g_capture_in_progress || ota_is_upload_in_progress()) {
-        LOG_SVC_WARN("Capture rejected: busy or OTA in progress");
+    if (g_capture_in_progress || ota_is_upload_in_progress() || ai_pipeline_is_reconfiguring()) {
+        LOG_SVC_WARN("Capture rejected: busy, OTA, or pipeline reconfig in progress");
         return AICAM_ERROR_BUSY;
     }
     g_capture_in_progress = AICAM_TRUE;

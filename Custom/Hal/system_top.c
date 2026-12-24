@@ -164,6 +164,8 @@ static void system_top_printf_info(void)
         LOG_SIMPLE("Hal Fast Memory: %lu / %lu bytes (%.2f%%)", used_size, total_size, (float)used_size * 100.0f / (float)total_size);
     if (hal_mem_get_info(&total_size, &used_size, MEM_LARGE) == 0)
         LOG_SIMPLE("Hal Large Memory: %lu / %lu bytes (%.2f%%)", used_size, total_size, (float)used_size * 100.0f / (float)total_size);
+    if (hal_mem_get_info(&total_size, &used_size, MEM_VIDEO) == 0)
+        LOG_SIMPLE("Hal Video Memory: %lu / %lu bytes (%.2f%%)", used_size, total_size, (float)used_size * 100.0f / (float)total_size);
 
 #if (LWIP_STATS && MEM_STATS)
     LOG_SIMPLE("LWIP Heap Memory: %lu / %lu bytes (%.2f%%)", lwip_stats.mem.used, lwip_stats.mem.used + lwip_stats.mem.avail, (float)lwip_stats.mem.used * 100.0f / (float)(lwip_stats.mem.used + lwip_stats.mem.avail));

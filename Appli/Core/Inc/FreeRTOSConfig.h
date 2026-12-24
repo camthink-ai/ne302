@@ -72,7 +72,13 @@ extern uint32_t SystemCoreClock;
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
 #define configMAX_PRIORITIES                     ( 64 )
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)256)
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
 #define configTOTAL_HEAP_SIZE                    ((size_t)1024 * 256)
+#else
+/* 32MB PSRAM: live txfr_byte_pool peak is ~36 KB; 128 KB keeps >3.5x headroom
+ * in PSRAM while returning 128 KB to MEM_LARGE. */
+#define configTOTAL_HEAP_SIZE                    ((size_t)1024 * 128)
+#endif
 #define configSTACK_ALLOCATION_FROM_SEPARATE_HEAP 0
 #define configMAX_TASK_NAME_LEN                  ( 16 )
 #define configUSE_TRACE_FACILITY                 0

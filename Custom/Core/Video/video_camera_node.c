@@ -441,7 +441,11 @@ static aicam_result_t video_camera_start_device(video_camera_node_data_t *data) 
         data->pipe_param.fps = data->config.fps;
         data->pipe_param.format = data->config.format;
         data->pipe_param.bpp = data->config.bpp;
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
         data->pipe_param.buffer_nb = 3;
+#else
+        data->pipe_param.buffer_nb = (data->pipe_param.width >= 1920 && data->pipe_param.height >= 1080) ? 2 : 3;
+#endif
 
         LOG_CORE_INFO("Camera node set pipe param: %dx%d@%dfps, format=%d, bpp=%d",
                       data->pipe_param.width, data->pipe_param.height, data->pipe_param.fps,

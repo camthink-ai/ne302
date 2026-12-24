@@ -34,6 +34,7 @@
 #include "board_hw.h"
 #include "isp_api.h"        /* ISP_GetLuxEstimation for the day/night task */
 #include "fsbl_app_common.h"
+#include "mem.h"
 #include "mem_map.h"
 #include "pixel_format_map.h"
 #include "u0_module.h"
@@ -1954,9 +1955,9 @@ aicam_result_t device_service_stop(void)
     }
     g_device_service.fill_light_active = AICAM_FALSE;
     
-    // Stop camera if running
+    // Stop camera if running (keep camera_config.enabled in sync with hardware)
     if (g_device_service.camera_initialized && g_device_service.camera_device) {
-        device_stop(g_device_service.camera_device);
+        (void)device_service_camera_stop();
     }
     
     g_device_service.running = AICAM_FALSE;
@@ -3037,6 +3038,16 @@ aicam_result_t device_service_camera_capture_ex(uint8_t **buffer, int *out_len,
         }
     }
 
+    /* Release oversized MEM_VIDEO encode scratch buffer immediately before
+     * returning so MEM_VIDEO stays clean for subsequent snapshots / stream switches. */
+    if (*buffer != NULL && *out_len > 0 && hal_mem_is_video(*buffer)) {
+        uint8_t *compact = (uint8_t *)buffer_calloc(1, (size_t)(*out_len));
+        if (compact) {
+            memcpy(compact, *buffer, (size_t)(*out_len));
+            device_service_camera_free_jpeg_buffer(*buffer);
+            *buffer = compact;
+        }
+    }
 
 cleanup:
     // 6. clean up and release resources
@@ -3239,7 +3250,13 @@ aicam_result_t device_service_camera_capture_fast_ex(uint8_t **buffer, int *out_
         pipe1_param.fps = g_device_service.camera_config.fps;
         pipe1_param.format = DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1;
         pipe1_param.bpp = 2;
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
         pipe1_param.buffer_nb = 2;
+#else
+        /* 4MP on 32MB PSRAM uses 1-frame on-demand DCMIPP snapshot (7.79 MiB
+         * fits cleanly inside 12.75 MiB MEM_VIDEO). */
+        pipe1_param.buffer_nb = (pipe1_param.width >= 2688) ? 1 : 2;
+#endif
         ret = device_ioctl(g_device_service.camera_device, CAM_CMD_SET_PIPE1_PARAM, (uint8_t *)&pipe1_param, sizeof(pipe_params_t));
         if (ret != 0) {
             LOG_SVC_ERROR("[FAST] Failed to set pipe1 params: %d, continuing anyway", ret);
@@ -3467,6 +3484,15 @@ aicam_result_t device_service_camera_capture_fast_ex(uint8_t **buffer, int *out_
         }
     }
 
+    /* Release oversized MEM_VIDEO encode scratch buffer immediately before returning. */
+    if (*buffer != NULL && *out_len > 0 && hal_mem_is_video(*buffer)) {
+        uint8_t *compact = (uint8_t *)buffer_calloc(1, (size_t)(*out_len));
+        if (compact) {
+            memcpy(compact, *buffer, (size_t)(*out_len));
+            device_service_camera_free_jpeg_buffer(*buffer);
+            *buffer = compact;
+        }
+    }
 
 cleanup:
     // 12. Clean up and release resources (same as device_service_camera_capture)

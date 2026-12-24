@@ -167,7 +167,7 @@ static void qs_stop_camera_pipes(aicam_bool_t need_ai)
     if (!s_cam_dev) return;
     /* Pass arg=1: detach without allocating a replacement frame because
      * device_stop() immediately tears down the pipes right below. Avoids a
-     * pointless extra 4MP (7.79 MiB) allocation right before teardown. */
+     * pointless 3rd 4MP (7.79 MiB) allocation that fails on 32 MB PSRAM. */
     (void)device_ioctl(s_cam_dev, CAM_CMD_UNSHARE_PIPE1_BUFFER, s_main_fb, 1);
     if (need_ai) {
         (void)device_ioctl(s_cam_dev, CAM_CMD_UNSHARE_PIPE2_BUFFER, s_ai_fb, 1);
@@ -195,7 +195,13 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
     pipe1.fps = 30;
     pipe1.format = DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1;
     pipe1.bpp = 2;
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
     pipe1.buffer_nb = 2;
+#else
+    /* 4MP on 32MB PSRAM uses 1-frame on-demand DCMIPP snapshot (7.79 MiB
+     * fits inside 12.75 MiB MEM_VIDEO with 4.96 MiB spare). */
+    pipe1.buffer_nb = (pipe1.width >= 2688) ? 1 : 2;
+#endif
     int ret = device_ioctl(s_cam_dev, CAM_CMD_SET_PIPE1_PARAM, (uint8_t *)&pipe1, sizeof(pipe_params_t));
     if (ret != 0) return ret;
 

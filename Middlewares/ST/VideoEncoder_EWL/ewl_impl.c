@@ -407,7 +407,7 @@ __weak i32 EWLMallocLinear(const void *instance, u32 size, EWLLinearMem_t *info)
 #elif (EWL_ALLOC_API == EWL_USE_STM32MPM_MM)
 #error "no STM32MPM yet"
 #elif (EWL_ALLOC_API == EWL_USER_MM)
-  info->virtualAddress = hal_mem_alloc_aligned(size_aligned, 32, MEM_LARGE);
+  info->virtualAddress = hal_mem_alloc_aligned(size_aligned, 32, MEM_VIDEO);
 #else
 #error "incorrect EWL memory management configuration"
 #endif /* EWL_ALLOC_API */

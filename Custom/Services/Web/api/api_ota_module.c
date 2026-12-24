@@ -1584,23 +1584,10 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             }
         }
 
-        // Stop camera during OTA to prevent XSPI bus contention during flash erase
-        ctx->camera_was_stopped = AICAM_FALSE;
-        if (device_service_camera_stop() == AICAM_OK) {
-            ctx->camera_was_stopped = AICAM_TRUE;
-            uint32_t primask = __get_PRIMASK();
-            __disable_irq();
-            if (g_ota_active_session_id == session_id) {
-                g_ota_stopped_camera = AICAM_TRUE;
-                g_ota_last_activity_tick = osKernelGetTickCount();
-            }
-            if (!primask) {
-                __enable_irq();
-            }
-            LOG_SVC_INFO("Camera stopped for OTA upgrade (XSPI bus contention prevention)");
-        }
-
-        // Wait for any in-progress capture to complete before starting flash erase
+        // Wait for any in-progress capture to complete BEFORE stopping the camera
+        // (stopping camera while capture holds PIPE1/PIPE2 buffers would free them
+        // out from under JPEG encode / AI inference; ota_is_upload_in_progress()
+        // is already set so no new capture can start).
         if (system_service_capture_in_progress()) {
             LOG_SVC_INFO("OTA waiting for capture to complete...");
             uint32_t wait_start = osKernelGetTickCount();
@@ -1620,6 +1607,29 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
                 LOG_SVC_WARN("OTA proceeding despite capture still in progress (timeout)");
             } else {
                 LOG_SVC_INFO("Capture completed, OTA proceeding");
+            }
+        }
+
+        // Stop camera during OTA to prevent XSPI bus contention during flash erase.
+        // Only record camera_was_stopped if the camera was actually enabled so
+        // abort/completion does not spuriously start a previously stopped camera.
+        ctx->camera_was_stopped = AICAM_FALSE;
+        {
+            camera_config_t cam_cfg;
+            aicam_bool_t cam_was_enabled =
+                (device_service_camera_get_config(&cam_cfg) == AICAM_OK && cam_cfg.enabled);
+            if (cam_was_enabled && device_service_camera_stop() == AICAM_OK) {
+                ctx->camera_was_stopped = AICAM_TRUE;
+                uint32_t primask = __get_PRIMASK();
+                __disable_irq();
+                if (g_ota_active_session_id == session_id) {
+                    g_ota_stopped_camera = AICAM_TRUE;
+                    g_ota_last_activity_tick = osKernelGetTickCount();
+                }
+                if (!primask) {
+                    __enable_irq();
+                }
+                LOG_SVC_INFO("Camera stopped for OTA upgrade (XSPI bus contention prevention)");
             }
         }
 

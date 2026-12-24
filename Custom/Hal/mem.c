@@ -30,6 +30,9 @@
 /* Static memory pool buffers */
 static uint8_t internal_slab_buffer[MEM_INTERNAL_SIZE] ALIGN_32 SRAM_POOL;
 static uint8_t external_slab_buffer[MEM_EXTERNAL_SIZE] ALIGN_32 IN_PSRAM;
+#if MEM_VIDEO_SIZE > 0
+static uint8_t video_slab_buffer[MEM_VIDEO_SIZE] ALIGN_32 IN_PSRAM;
+#endif
 
 typedef struct {
     osMutexId_t mtx_id;
@@ -44,6 +47,9 @@ typedef mem_handle_s *mem_handle_t;
 /* Slab pool handles */
 static mem_handle_t g_internal_mem_handle = NULL;
 static mem_handle_t g_external_mem_handle = NULL;
+#if MEM_VIDEO_SIZE > 0
+static mem_handle_t g_video_mem_handle = NULL;
+#endif
 static bool g_slab_pools_initialized = false;
 
 /* Memory module structure */
@@ -200,6 +206,19 @@ int32_t hal_mem_init(void *internal_base, void *external_base)
         return MEM_ERROR;
     }
 
+#if MEM_VIDEO_SIZE > 0
+    /* Initialize dedicated video slab pool (PIPE1 + VENC) */
+    g_video_mem_handle = mem_pool_create(video_slab_buffer, MEM_VIDEO_SIZE, "video");
+    if (g_video_mem_handle == NULL) {
+        LOG_DRV_ERROR("Failed to initialize video slab pool\r\n");
+        mem_pool_destroy(g_external_mem_handle);
+        g_external_mem_handle = NULL;
+        mem_pool_destroy(g_internal_mem_handle);
+        g_internal_mem_handle = NULL;
+        return MEM_ERROR;
+    }
+#endif
+
     g_slab_pools_initialized = true;
     // printf("Slab memory pools initialized successfully\r\n");
 
@@ -216,6 +235,10 @@ void hal_mem_deinit(void)
     g_internal_mem_handle = NULL;
     mem_pool_destroy(g_external_mem_handle);
     g_external_mem_handle = NULL;
+#if MEM_VIDEO_SIZE > 0
+    mem_pool_destroy(g_video_mem_handle);
+    g_video_mem_handle = NULL;
+#endif
 
     g_slab_pools_initialized = false;
 
@@ -241,6 +264,18 @@ void *hal_mem_alloc(size_t size, mem_type_t type)
             if (g_external_mem_handle) {
                 ptr = mem_pool_alloc(g_external_mem_handle, size);
             }
+            break;
+
+        case MEM_VIDEO:
+#if MEM_VIDEO_SIZE > 0
+            if (g_video_mem_handle) {
+                ptr = mem_pool_alloc(g_video_mem_handle, size);
+            }
+#else
+            if (g_external_mem_handle) {
+                ptr = mem_pool_alloc(g_external_mem_handle, size);
+            }
+#endif
             break;
 
         case MEM_ANY:
@@ -296,6 +331,17 @@ void *hal_mem_alloc_aligned(size_t size, uint32_t alignment, mem_type_t type)
                 return mem_pool_alloc_aligned(g_external_mem_handle, size, alignment);
             }
             break;
+        case MEM_VIDEO:
+#if MEM_VIDEO_SIZE > 0
+            if (g_video_mem_handle) {
+                return mem_pool_alloc_aligned(g_video_mem_handle, size, alignment);
+            }
+#else
+            if (g_external_mem_handle) {
+                return mem_pool_alloc_aligned(g_external_mem_handle, size, alignment);
+            }
+#endif
+            break;
         case MEM_ANY:
         default:
             /* Choose based on size - small allocations go to internal */
@@ -314,6 +360,11 @@ void hal_mem_free(void *ptr)
     if (ptr == NULL) {
         return;
     }
+#if MEM_VIDEO_SIZE > 0
+    if (g_video_mem_handle && mem_pool_contains(g_video_mem_handle, ptr)) {
+        mem_pool_free(g_video_mem_handle, ptr);
+    } else
+#endif
     if (g_external_mem_handle && mem_pool_contains(g_external_mem_handle, ptr)) {
         mem_pool_free(g_external_mem_handle, ptr);
     } else if (g_internal_mem_handle && mem_pool_contains(g_internal_mem_handle, ptr)) {
@@ -368,6 +419,18 @@ int32_t hal_mem_get_info(uint32_t *total_size, uint32_t *used_size, mem_type_t t
                 MEM_UNLOCK(g_external_mem_handle);
             }
             break;
+        case MEM_VIDEO:
+#if MEM_VIDEO_SIZE > 0
+            if (g_video_mem_handle) {
+                MEM_LOCK(g_video_mem_handle);
+                ngx_slab_stat(g_video_mem_handle->pool, &stat_info);
+                *total_size = stat_info.pool_size;
+                *used_size = stat_info.used_size;
+                MEM_UNLOCK(g_video_mem_handle);
+                break;
+            }
+#endif
+            return MEM_ERROR;
         case MEM_ANY:
         default:
             *total_size = 0;
@@ -398,6 +461,9 @@ int32_t hal_mem_get_stats(void)
     }
     mem_pool_stat(g_internal_mem_handle);
     mem_pool_stat(g_external_mem_handle);
+#if MEM_VIDEO_SIZE > 0
+    mem_pool_stat(g_video_mem_handle);
+#endif
     return MEM_OK;
 }
 
@@ -412,11 +478,32 @@ bool hal_mem_is_internal(void *ptr)
 
 bool hal_mem_is_external(void *ptr)
 {
-    if (!g_slab_pools_initialized || ptr == NULL || !g_external_mem_handle) {
+    if (!g_slab_pools_initialized || ptr == NULL) {
         return false;
     }
 
-    return mem_pool_contains(g_external_mem_handle, ptr);
+    if (g_external_mem_handle && mem_pool_contains(g_external_mem_handle, ptr)) {
+        return true;
+    }
+#if MEM_VIDEO_SIZE > 0
+    if (g_video_mem_handle && mem_pool_contains(g_video_mem_handle, ptr)) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool hal_mem_is_video(void *ptr)
+{
+    if (!g_slab_pools_initialized || ptr == NULL) {
+        return false;
+    }
+#if MEM_VIDEO_SIZE > 0
+    if (g_video_mem_handle && mem_pool_contains(g_video_mem_handle, ptr)) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 
@@ -440,12 +527,18 @@ static int hal_mem_slab_cmd(int argc, char *argv[])
     if (strcmp(cmd, "status") == 0) {
         mem_pool_status(g_internal_mem_handle);
         mem_pool_status(g_external_mem_handle);
+#if MEM_VIDEO_SIZE > 0
+        mem_pool_status(g_video_mem_handle);
+#endif
         if (g_mem_lock_fail_count > 0) {
             LOG_SIMPLE("Slab lock failures (ISR/invalid context): %lu\r\n", (unsigned long)g_mem_lock_fail_count);
         }
     } else if (strcmp(cmd, "validate") == 0) {
         LOG_SIMPLE("Internal pool validate: %d\r\n", mem_pool_validate(g_internal_mem_handle));
         LOG_SIMPLE("External pool validate: %d\r\n", mem_pool_validate(g_external_mem_handle));
+#if MEM_VIDEO_SIZE > 0
+        LOG_SIMPLE("Video pool validate: %d\r\n", mem_pool_validate(g_video_mem_handle));
+#endif
     } else if (strcmp(cmd, "aligned") == 0) {
         if (argc < 4) {
             LOG_SIMPLE("Usage: aligned <size> <alignment>\r\n");

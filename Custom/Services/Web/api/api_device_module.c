@@ -23,6 +23,7 @@
 #include "json_config_internal.h"
 #include "wake_scheduler.h"
 #include "ai_service.h"
+#include "Services/Video/video_stream_hub.h"
 #include "ota_service.h"
 #include "ota_header.h"
 #include "storage.h"
@@ -876,21 +877,24 @@ aicam_result_t device_image_config_handler(http_handler_context_t *ctx) {
 
         cJSON_Delete(request_json);
 
-        // Determine whether changes require restarting AI pipeline
-        aicam_bool_t need_restart_pipeline = AICAM_FALSE;
+        // Determine whether sensor-level changes require pausing an active AI pipeline
+        aicam_bool_t sensor_changed = AICAM_FALSE;
         if (old_image_config.brightness != image_config.brightness ||
             old_image_config.contrast != image_config.contrast ||
             old_image_config.horizontal_flip != image_config.horizontal_flip ||
             old_image_config.vertical_flip != image_config.vertical_flip ||
             old_image_config.aec != image_config.aec) {
-            need_restart_pipeline = AICAM_TRUE;
+            sensor_changed = AICAM_TRUE;
         }
 
-        if (need_restart_pipeline) {
+        aicam_bool_t pipeline_was_running = AICAM_FALSE;
+        if (sensor_changed) {
             // Guard against Video Hub / preview auto-restarting pipeline mid-reconfig
             ai_pipeline_reconfig_enter();
-            // Stop pipeline before applying camera-related changes
-            ai_pipeline_stop();
+            pipeline_was_running = ai_pipeline_is_running();
+            if (pipeline_was_running) {
+                ai_pipeline_stop();
+            }
         }
 
         // Apply the updated configuration (always updates config + persistence)
@@ -903,9 +907,12 @@ aicam_result_t device_image_config_handler(http_handler_context_t *ctx) {
             (void)camera_exposure_cap_set(image_config.exposure_cap_us);
         }
 
-        if (need_restart_pipeline) {
-            // Restart pipeline only when necessary
-            ai_pipeline_start();
+        if (sensor_changed) {
+            // Only restart pipeline if it was already running (or a subscriber joined mid-reconfig)
+            if (pipeline_was_running ||
+                (video_hub_is_initialized() && video_hub_has_subscribers())) {
+                ai_pipeline_start();
+            }
             ai_pipeline_reconfig_exit();
         }
         

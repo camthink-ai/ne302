@@ -171,7 +171,7 @@ static void camera_ircut_write(uint8_t night)
 #define CAMERA_MAX_READY_BUFFERS        8
 #define CAMERA_DEFAULT_STARTUP_SKIP_FRAMES  10   // Default frames to skip on startup for stabilization
 
-static int pipe_buffer_acquire(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_param, camera_dq_t *dq);
+static int pipe_buffer_acquire(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_param, camera_dq_t *dq, mem_type_t mem_type);
 static int pipe_buffer_release(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_param, camera_dq_t *dq);
 
 static camera_t g_camera = {0};
@@ -815,6 +815,22 @@ static void main_pipe_frame_event()
 {
     int ret;
     pipe_buffer_t *buffer,*buffer1;
+
+    if (g_camera.pipe1_ondemand) {
+        DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
+        if (hdcmipp != NULL) {
+            /* HAL_DCMIPP_IRQHandler disables PIPE1_VSYNC when snapshot ends;
+             * re-enable it immediately so ISP AE/AWB continues uninterrupted. */
+            __HAL_DCMIPP_ENABLE_IT(hdcmipp, DCMIPP_IT_PIPE1_VSYNC);
+        }
+        if (g_camera.pipe1_snap_active) {
+            g_camera.pipe1_snap_active = false;
+            g_camera.pipe1_snap_done = true;
+            osSemaphoreRelease(g_camera.sem_pipe1);
+        }
+        return;
+    }
+
     bool frame_is_valid = (g_camera.skip_frame_counter == 0);
     
     // check pipe state and buffer validity
@@ -952,6 +968,9 @@ int CMW_CAMERA_PIPE_VsyncEventCallback(uint32_t pipe)
   if (pipe == DCMIPP_PIPE1) {
     g_camera.pipe1_vsync_count++;
     g_camera.current_frame_id++;
+    if (g_camera.pipe1_ondemand && g_camera.skip_frame_counter > 0) {
+      g_camera.skip_frame_counter--;
+    }
     app_main_pipe_vsync_event();
   } else if (pipe == DCMIPP_PIPE2) {
     g_camera.pipe2_vsync_count++;
@@ -1000,7 +1019,8 @@ static int pipe_start_common(camera_t *camera, uint32_t pipe_id, pipe_buffer_t *
             return AICAM_ERROR_NO_MEMORY;
         }
         
-        ret = pipe_buffer_acquire(*pipe_buffer, pipe_param, dq);
+        mem_type_t buf_mem_type = (pipe_id == DCMIPP_PIPE1) ? MEM_VIDEO : MEM_LARGE;
+        ret = pipe_buffer_acquire(*pipe_buffer, pipe_param, dq, buf_mem_type);
         if(ret != 0){
             LOG_DRV_ERROR("pipe%lu buffer acquire failed \r\n", pipe_id);
             pipe_buffer_release(*pipe_buffer, pipe_param, dq);
@@ -1033,6 +1053,13 @@ static int pipe_start_common(camera_t *camera, uint32_t pipe_id, pipe_buffer_t *
                                                   DCMIPP_CSI_FLAG_SPKTERR | 
                                                   DCMIPP_CSI_FLAG_IDERR);
             }
+            if (hdcmipp != NULL) {
+                if (pipe_id == DCMIPP_PIPE1) {
+                    /* Ensure continuous mode clears any prior DCMIPP_MODE_SNAPSHOT bit
+                     * because HAL DCMIPP_SetConfig uses bitwise OR on P1FCTCR. */
+                    CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTMODE);
+                }
+            }
             ret = CMW_CAMERA_Start(pipe_id, buffer->data, CMW_MODE_CONTINUOUS);
             if(ret == CMW_ERROR_NONE){
                 *pipe_state = PIPE_START;
@@ -1058,8 +1085,237 @@ static int pipe_start_common(camera_t *camera, uint32_t pipe_id, pipe_buffer_t *
     return AICAM_OK;
 }
 
+/* On-demand single-frame PIPE1 snapshot mode (buffer_nb == 1):
+ * Keeps 0 B allocated while idle (PIPE2 previews/AI run uninterrupted) and
+ * keeps P1FSCR.PIPEN + PIPE1_VSYNC active so ISP AE/AWB statistics stay alive.
+ * A single 4MP buffer is allocated in MEM_VIDEO only when a capture is requested
+ * and freed immediately on CAM_CMD_RETURN_PIPE1_BUFFER. */
+static int pipe1_start_ondemand(camera_t *camera)
+{
+    if (!camera->is_init) {
+        return AICAM_ERROR_NOT_FOUND;
+    }
+    if (camera->state.pipe1_state == PIPE_START) {
+        return AICAM_OK;
+    }
+    DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
+    if (hdcmipp == NULL) {
+        return AICAM_ERROR;
+    }
+
+    camera->pipe1_ondemand = true;
+    camera->pipe1_snap_buf = NULL;
+    camera->pipe1_snap_active = false;
+    camera->pipe1_snap_done = false;
+    camera->skip_frame_counter = camera->startup_skip_frames;
+
+    /* If PIPE2 is not active (e.g. quick_snapshot without AI), run one
+     * CMW_CAMERA_Start snapshot so Camera_Drv.Start() & CSI VC0 are started. */
+    if (camera->state.pipe2_state != PIPE_START) {
+        size_t frame_bytes = (size_t)camera->pipe1_param.width *
+                             (size_t)camera->pipe1_param.height *
+                             (size_t)camera->pipe1_param.bpp;
+        uint8_t *kick_buf = hal_mem_alloc_aligned(frame_bytes, CAMERA_MEMORY_ALIGNMENT, MEM_VIDEO);
+        if (kick_buf == NULL) {
+            camera->pipe1_ondemand = false;
+            return AICAM_ERROR_NO_MEMORY;
+        }
+        while (osSemaphoreAcquire(camera->sem_pipe1, 0) == osOK) {}
+        CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTREQ | DCMIPP_P1FCTCR_CPTMODE);
+        __HAL_DCMIPP_CLEAR_FLAG(hdcmipp, DCMIPP_FLAG_PIPE1_FRAME | DCMIPP_FLAG_PIPE1_OVR | DCMIPP_FLAG_AXI_TRANSFER_ERROR);
+        hdcmipp->PipeState[DCMIPP_PIPE1] = HAL_DCMIPP_PIPE_STATE_READY;
+        camera->pipe1_snap_active = true;
+        camera->pipe1_snap_done = false;
+        int32_t ret = CMW_CAMERA_Start(DCMIPP_PIPE1, kick_buf, CMW_MODE_SNAPSHOT);
+        if (ret != CMW_ERROR_NONE) {
+            camera->pipe1_snap_active = false;
+            camera->pipe1_ondemand = false;
+            hal_mem_free(kick_buf);
+            LOG_DRV_ERROR("pipe1 on-demand kick start failed: %ld", (long)ret);
+            return AICAM_ERROR;
+        }
+        (void)osSemaphoreAcquire(camera->sem_pipe1, 500);
+        CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTREQ);
+        uint32_t t0 = HAL_GetTick();
+        while ((hdcmipp->Instance->CMSR1 & DCMIPP_CMSR1_P1CPTACT) != 0U &&
+               (HAL_GetTick() - t0) < 100U) {
+            osDelay(1);
+        }
+        WRITE_REG(hdcmipp->Instance->P1PPM0AR1, 0U);
+        camera->pipe1_snap_active = false;
+        hal_mem_free(kick_buf);
+    } else {
+        /* PIPE2 already started sensor + CSI VC0. Arm PIPE1 VC0 + PIPEN with
+         * CPTREQ=0 (no DMA writes, 0 B buffer) and enable PIPE1 VSYNC for ISP. */
+        CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTREQ | DCMIPP_P1FCTCR_CPTMODE);
+        WRITE_REG(hdcmipp->Instance->P1PPM0AR1, 0U);
+        MODIFY_REG(hdcmipp->Instance->P1FSCR, DCMIPP_P1FSCR_VC,
+                   DCMIPP_VIRTUAL_CHANNEL0 << DCMIPP_P1FSCR_VC_Pos);
+        SET_BIT(hdcmipp->Instance->P1FSCR, DCMIPP_P1FSCR_PIPEN);
+    }
+
+    __HAL_DCMIPP_CLEAR_FLAG(hdcmipp, DCMIPP_FLAG_PIPE1_VSYNC | DCMIPP_FLAG_PIPE1_FRAME |
+                                     DCMIPP_FLAG_PIPE1_OVR | DCMIPP_FLAG_AXI_TRANSFER_ERROR);
+    hdcmipp->PipeState[DCMIPP_PIPE1] = HAL_DCMIPP_PIPE_STATE_READY;
+    __HAL_DCMIPP_ENABLE_IT(hdcmipp, DCMIPP_IT_PIPE1_VSYNC);
+    camera->state.pipe1_state = PIPE_START;
+    LOG_DRV_INFO("pipe1 started in on-demand snapshot mode (%dx%d, 0 B idle)",
+                 camera->pipe1_param.width, camera->pipe1_param.height);
+    return AICAM_OK;
+}
+
+static int pipe1_stop_ondemand(camera_t *camera, bool stop_vc)
+{
+    DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
+    if (hdcmipp != NULL) {
+        __HAL_DCMIPP_DISABLE_IT(hdcmipp, DCMIPP_IT_PIPE1_FRAME | DCMIPP_IT_PIPE1_VSYNC | DCMIPP_IT_PIPE1_OVR);
+        if (stop_vc) {
+            (void)HAL_DCMIPP_CSI_PIPE_Stop(hdcmipp, DCMIPP_PIPE1, DCMIPP_VIRTUAL_CHANNEL0);
+        } else {
+            /* Stop PIPE1 ONLY without touching shared CSI VC0 (PIPE2 stays live). */
+            CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTREQ | DCMIPP_P1FCTCR_CPTMODE);
+            uint32_t t0 = HAL_GetTick();
+            while ((hdcmipp->Instance->CMSR1 & DCMIPP_CMSR1_P1CPTACT) != 0U &&
+                   (HAL_GetTick() - t0) < 100U) {
+                osDelay(1);
+            }
+            CLEAR_BIT(hdcmipp->Instance->P1FSCR, DCMIPP_P1FSCR_PIPEN);
+            hdcmipp->PipeState[DCMIPP_PIPE1] = HAL_DCMIPP_PIPE_STATE_READY;
+        }
+        WRITE_REG(hdcmipp->Instance->P1PPM0AR1, 0U);
+        __HAL_DCMIPP_CLEAR_FLAG(hdcmipp, DCMIPP_FLAG_PIPE1_FRAME | DCMIPP_FLAG_PIPE1_VSYNC |
+                                         DCMIPP_FLAG_PIPE1_OVR | DCMIPP_FLAG_AXI_TRANSFER_ERROR);
+    }
+    if (camera->pipe1_snap_buf != NULL) {
+        hal_mem_free(camera->pipe1_snap_buf);
+        camera->pipe1_snap_buf = NULL;
+    }
+    camera->pipe1_ondemand = false;
+    camera->pipe1_snap_active = false;
+    camera->pipe1_snap_done = false;
+    camera->state.pipe1_state = PIPE_STOP;
+    return AICAM_OK;
+}
+
+/* Trigger a single 1-frame DCMIPP snapshot into a freshly allocated MEM_VIDEO
+ * buffer. Caller MUST hold camera->mtx_id (temporarily released while waiting
+ * on hardware DMA so PIPE2 preview/AI ioctls never stall). */
+static int pipe1_ondemand_capture(camera_t *camera, uint8_t **out_buf, uint32_t *out_size, uint32_t *out_frame_id)
+{
+    if (!camera || !out_buf || !out_size) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    if (camera->pipe1_snap_buf != NULL || camera->pipe1_snap_active) {
+        return AICAM_ERROR_BUSY;
+    }
+
+    /* Honor startup_skip_frames if a fast-capture caller arrives right after start */
+    if (camera->skip_frame_counter > 0) {
+        uint32_t wait_ms = (uint32_t)camera->skip_frame_counter * 45U + 200U;
+        uint32_t t0 = HAL_GetTick();
+        camera->mtx_isr = 0;
+        osMutexRelease(camera->mtx_id);
+        while (camera->skip_frame_counter > 0 && (HAL_GetTick() - t0) < wait_ms) {
+            osDelay(10);
+        }
+        osMutexAcquire(camera->mtx_id, osWaitForever);
+        camera->mtx_isr = 1;
+        if (!camera->pipe1_ondemand || camera->state.pipe1_state != PIPE_START) {
+            return AICAM_ERROR_NOT_SUPPORTED;
+        }
+        if (camera->pipe1_snap_buf != NULL || camera->pipe1_snap_active) {
+            return AICAM_ERROR_BUSY;
+        }
+    }
+
+    DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
+    if (hdcmipp == NULL) {
+        return AICAM_ERROR;
+    }
+
+    size_t frame_bytes = (size_t)camera->pipe1_param.width *
+                         (size_t)camera->pipe1_param.height *
+                         (size_t)camera->pipe1_param.bpp;
+    uint8_t *snap_buf = hal_mem_alloc_aligned(frame_bytes, CAMERA_MEMORY_ALIGNMENT, MEM_VIDEO);
+    if (snap_buf == NULL) {
+        LOG_DRV_ERROR("pipe1 on-demand snapshot alloc failed (%u bytes)", (unsigned)frame_bytes);
+        return AICAM_ERROR_NO_MEMORY;
+    }
+
+    while (osSemaphoreAcquire(camera->sem_pipe1, 0) == osOK) {}
+
+    CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTREQ | DCMIPP_P1FCTCR_CPTMODE);
+    __HAL_DCMIPP_CLEAR_FLAG(hdcmipp, DCMIPP_FLAG_PIPE1_FRAME | DCMIPP_FLAG_PIPE1_OVR | DCMIPP_FLAG_AXI_TRANSFER_ERROR);
+    __HAL_DCMIPP_CSI_CLEAR_FLAG(CSI_S, DCMIPP_CSI_FLAG_CRCERR | DCMIPP_CSI_FLAG_SYNCERR |
+                                       DCMIPP_CSI_FLAG_WDERR | DCMIPP_CSI_FLAG_SPKTERR | DCMIPP_CSI_FLAG_IDERR);
+    hdcmipp->PipeState[DCMIPP_PIPE1] = HAL_DCMIPP_PIPE_STATE_READY;
+
+    camera->pipe1_snap_buf = snap_buf;
+    camera->pipe1_snap_done = false;
+    camera->pipe1_snap_active = true;
+
+    HAL_StatusTypeDef hret = HAL_DCMIPP_CSI_PIPE_Start(hdcmipp, DCMIPP_PIPE1,
+                                                       DCMIPP_VIRTUAL_CHANNEL0,
+                                                       (uint32_t)snap_buf,
+                                                       DCMIPP_MODE_SNAPSHOT);
+    if (hret != HAL_OK) {
+        camera->pipe1_snap_active = false;
+        camera->pipe1_snap_buf = NULL;
+        hal_mem_free(snap_buf);
+        __HAL_DCMIPP_ENABLE_IT(hdcmipp, DCMIPP_IT_PIPE1_VSYNC);
+        LOG_DRV_ERROR("pipe1 on-demand snapshot start failed: %d", (int)hret);
+        return AICAM_ERROR;
+    }
+
+    /* Release camera mutex while waiting ~33-66ms for hardware DMA so PIPE2 stays fluent */
+    camera->mtx_isr = 0;
+    osMutexRelease(camera->mtx_id);
+    osStatus_t sem_st = osSemaphoreAcquire(camera->sem_pipe1, 1000);
+    osMutexAcquire(camera->mtx_id, osWaitForever);
+    camera->mtx_isr = 1;
+
+    if (sem_st != osOK || !camera->pipe1_snap_done) {
+        LOG_DRV_ERROR("pipe1 on-demand snapshot timeout (sem=%d done=%d cptact=%lu ovr=%d)",
+                      (int)sem_st, (int)camera->pipe1_snap_done,
+                      (unsigned long)((hdcmipp->Instance->CMSR1 & DCMIPP_CMSR1_P1CPTACT) ? 1U : 0U),
+                      __HAL_DCMIPP_GET_FLAG(hdcmipp, DCMIPP_FLAG_PIPE1_OVR) ? 1 : 0);
+        __HAL_DCMIPP_DISABLE_IT(hdcmipp, DCMIPP_IT_PIPE1_FRAME | DCMIPP_IT_PIPE1_OVR);
+        CLEAR_BIT(hdcmipp->Instance->P1FCTCR, DCMIPP_P1FCTCR_CPTREQ | DCMIPP_P1FCTCR_CPTMODE);
+        uint32_t t0 = HAL_GetTick();
+        while ((hdcmipp->Instance->CMSR1 & DCMIPP_CMSR1_P1CPTACT) != 0U &&
+               (HAL_GetTick() - t0) < 100U) {
+            osDelay(1);
+        }
+        WRITE_REG(hdcmipp->Instance->P1PPM0AR1, 0U);
+        hdcmipp->PipeState[DCMIPP_PIPE1] = HAL_DCMIPP_PIPE_STATE_READY;
+        __HAL_DCMIPP_ENABLE_IT(hdcmipp, DCMIPP_IT_PIPE1_VSYNC);
+        camera->pipe1_snap_active = false;
+        if (camera->pipe1_snap_buf != NULL) {
+            hal_mem_free(camera->pipe1_snap_buf);
+            camera->pipe1_snap_buf = NULL;
+        }
+        return AICAM_ERROR_TIMEOUT;
+    }
+
+    /* Ensure CPU reads freshly DMA'd pixels from PSRAM */
+    uintptr_t inv_start = ((uintptr_t)snap_buf) & ~((uintptr_t)31U);
+    uintptr_t inv_end = (((uintptr_t)snap_buf) + frame_bytes + 31U) & ~((uintptr_t)31U);
+    SCB_InvalidateDCache_by_Addr((uint32_t *)inv_start, (int32_t)(inv_end - inv_start));
+
+    *out_buf = snap_buf;
+    *out_size = (uint32_t)frame_bytes;
+    if (out_frame_id != NULL) {
+        *out_frame_id = (uint32_t)camera->current_frame_id;
+    }
+    return AICAM_OK;
+}
+
 static int pipe1_start(camera_t *camera)
 {
+    if (camera->pipe1_param.buffer_nb == 1) {
+        return pipe1_start_ondemand(camera);
+    }
+    camera->pipe1_ondemand = false;
     return pipe_start_common(camera, DCMIPP_PIPE1, &camera->pipe1_buffer, 
                            &camera->pipe1_param, &camera->pipe1_dq, &camera->state.pipe1_state);
 }
@@ -1145,6 +1401,10 @@ static int pipe_stop_common(camera_t *camera, uint32_t pipe_id, pipe_buffer_t **
 
 static int pipe1_stop(camera_t *camera)
 {
+    if (camera->pipe1_ondemand) {
+        bool stop_vc = (camera->state.pipe2_state != PIPE_START);
+        return pipe1_stop_ondemand(camera, stop_vc);
+    }
     return pipe_stop_common(camera, DCMIPP_PIPE1, &camera->pipe1_buffer, 
                           &camera->pipe1_param, &camera->pipe1_dq, &camera->state.pipe1_state);
 }
@@ -1188,21 +1448,46 @@ static int camera_start(void *priv)
      * frame (seeded from NVS "ae_state" by the snapshot thread). */
     (void)CMW_CAMERA_EnableRestartState(&s_ae_restart_state);
 
-    if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE1_BIT) != 0){
-        ret = pipe1_start(camera);
-        if(ret != AICAM_OK){
-            camera->mtx_isr = 0;
-            osMutexRelease(camera->mtx_id);
-            return ret;
-        }
-    }
+    /* When PIPE1 uses on-demand snapshot (buffer_nb == 1) alongside PIPE2,
+     * start PIPE2 first so CMW_CAMERA_Start(PIPE2) brings up sensor + CSI VC0. */
+    bool start_pipe2_first = ((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE1_BIT) != 0) &&
+                             ((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE2_BIT) != 0) &&
+                             (camera->pipe1_param.buffer_nb == 1);
 
-    if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE2_BIT) != 0){
+    if (start_pipe2_first) {
         ret = pipe2_start(camera);
         if(ret != AICAM_OK){
             camera->mtx_isr = 0;
             osMutexRelease(camera->mtx_id);
             return ret;
+        }
+        ret = pipe1_start(camera);
+        if(ret != AICAM_OK){
+            pipe2_stop(camera);
+            camera->mtx_isr = 0;
+            osMutexRelease(camera->mtx_id);
+            return ret;
+        }
+    } else {
+        if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE1_BIT) != 0){
+            ret = pipe1_start(camera);
+            if(ret != AICAM_OK){
+                camera->mtx_isr = 0;
+                osMutexRelease(camera->mtx_id);
+                return ret;
+            }
+        }
+
+        if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE2_BIT) != 0){
+            ret = pipe2_start(camera);
+            if(ret != AICAM_OK){
+                if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE1_BIT) != 0){
+                    pipe1_stop(camera);
+                }
+                camera->mtx_isr = 0;
+                osMutexRelease(camera->mtx_id);
+                return ret;
+            }
         }
     }
 
@@ -1442,9 +1727,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_INVALID_PARAM;
                 break;
             }
-            /* One buffer cannot work: the frame event needs somewhere to write
-               while a consumer holds the published frame. */
-            if(((pipe_params_t *)ubuf)->buffer_nb < 2){
+            /* buffer_nb == 1 selects on-demand single-frame DCMIPP snapshot mode;
+               buffer_nb >= 2 uses continuous multi-buffer DMA ring. */
+            if(((pipe_params_t *)ubuf)->buffer_nb < 1){
                 ret = AICAM_ERROR_INVALID_PARAM;
                 break;
             }
@@ -1526,6 +1811,16 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_NOT_SUPPORTED;
                 break;
             }
+            if (camera->pipe1_ondemand) {
+                uint8_t *snap_buf = NULL;
+                uint32_t snap_sz = 0;
+                ret = pipe1_ondemand_capture(camera, &snap_buf, &snap_sz, NULL);
+                if (ret == AICAM_OK) {
+                    *((unsigned char **)ubuf) = snap_buf;
+                    ret = (int)snap_sz;
+                }
+                break;
+            }
             buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe1_buffer, &camera->pipe1_param,
                                                 &camera->pipe1_dq, &camera->state.pipe1_state, camera->sem_pipe1,
                                                 (arg & CAM_GET_BUF_FLAG_CLEAN) != 0UL,
@@ -1566,6 +1861,11 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
         case CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID:
             if(camera->state.pipe1_state != PIPE_START){
                 ret = AICAM_ERROR_NOT_SUPPORTED;
+                break;
+            }
+            if (camera->pipe1_ondemand) {
+                camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;
+                ret = pipe1_ondemand_capture(camera, &result->buffer, &result->size, &result->frame_id);
                 break;
             }
             buffer = pipe_wait_for_ready_buffer(camera, &camera->pipe1_buffer, &camera->pipe1_param,
@@ -1619,6 +1919,20 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_NOT_FOUND;
                 break;
             }
+            if (camera->pipe1_ondemand) {
+                if (camera->pipe1_snap_buf != NULL && camera->pipe1_snap_buf == ubuf) {
+                    DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
+                    if (hdcmipp != NULL) {
+                        WRITE_REG(hdcmipp->Instance->P1PPM0AR1, 0U);
+                    }
+                    hal_mem_free(camera->pipe1_snap_buf);
+                    camera->pipe1_snap_buf = NULL;
+                    ret = AICAM_OK;
+                } else {
+                    ret = AICAM_ERROR_NOT_FOUND;
+                }
+                break;
+            }
             // printf("Return PIPE1 buffer: 0x%p, osThreadGetId: 0x%p\r\n", ubuf, osThreadGetId());
             ret = AICAM_ERROR_NOT_FOUND; /* caller can fall back to the other pipe's pool */
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
@@ -1655,6 +1969,10 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
         case CAM_CMD_LOCK_PIPE1_BUFFER:
             if(camera->state.pipe1_state != PIPE_START){
                 ret = AICAM_ERROR_NOT_SUPPORTED;
+                break;
+            }
+            if (camera->pipe1_ondemand) {
+                ret = (camera->pipe1_snap_buf != NULL && camera->pipe1_snap_buf == ubuf) ? AICAM_OK : AICAM_ERROR_NOT_FOUND;
                 break;
             }
             if ((arg & CAM_LOCK_FLAG_YIELD_TO_CLEAN) != 0UL && camera->pipe1_clean_waiters > 0) {
@@ -1699,6 +2017,10 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
         case CAM_CMD_UNLOCK_PIPE1_BUFFER:
             if(camera->state.pipe1_state != PIPE_START){
                 ret = AICAM_ERROR_NOT_SUPPORTED;
+                break;
+            }
+            if (camera->pipe1_ondemand) {
+                ret = (camera->pipe1_snap_buf != NULL && camera->pipe1_snap_buf == ubuf) ? AICAM_OK : AICAM_ERROR_NOT_FOUND;
                 break;
             }
             ret = AICAM_ERROR_NOT_FOUND;
@@ -1769,6 +2091,19 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_NOT_SUPPORTED;
                 break;
             }
+            if (camera->pipe1_ondemand) {
+                if (camera->pipe1_snap_buf != NULL && camera->pipe1_snap_buf == ubuf) {
+                    DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
+                    if (hdcmipp != NULL) {
+                        WRITE_REG(hdcmipp->Instance->P1PPM0AR1, 0U);
+                    }
+                    camera->pipe1_snap_buf = NULL;
+                    ret = AICAM_OK;
+                } else {
+                    ret = AICAM_ERROR_NOT_FOUND;
+                }
+                break;
+            }
             ret = AICAM_ERROR_NOT_FOUND;
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
                 if (camera->pipe1_buffer[i].data == ubuf && camera->pipe1_buffer[i].state == BUFFER_IN_USE && camera->pipe1_buffer[i].owner_count == 1 && camera->pipe1_buffer[i].owner_list[0] == osThreadGetId()) {
@@ -1782,7 +2117,12 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                         ret = AICAM_OK;
                         break;
                     }
-                    new_buffer = hal_mem_alloc_aligned(g_camera.pipe1_param.width * g_camera.pipe1_param.height * g_camera.pipe1_param.bpp, CAMERA_MEMORY_ALIGNMENT, MEM_LARGE);
+                    size_t frame_bytes = (size_t)g_camera.pipe1_param.width * g_camera.pipe1_param.height * g_camera.pipe1_param.bpp;
+                    new_buffer = hal_mem_alloc_aligned(frame_bytes, CAMERA_MEMORY_ALIGNMENT, MEM_VIDEO);
+                    if(new_buffer == NULL){
+                        /* Fall back to MEM_LARGE when MEM_VIDEO is at peak */
+                        new_buffer = hal_mem_alloc_aligned(frame_bytes, CAMERA_MEMORY_ALIGNMENT, MEM_LARGE);
+                    }
                     if(new_buffer == NULL){
                         ret = AICAM_ERROR_OUT_OF_MEMORY;
                         break;
@@ -1900,7 +2240,7 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
     osMutexRelease(camera->mtx_id);
     return ret;
 }
-static int pipe_buffer_acquire(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_param, camera_dq_t *dq)
+static int pipe_buffer_acquire(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_param, camera_dq_t *dq, mem_type_t mem_type)
 {
     for (int i = 0; i < pipe_param->buffer_nb; i++) {
         pipe_buffer[i].state = BUFFER_IDLE;
@@ -1908,7 +2248,7 @@ static int pipe_buffer_acquire(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_p
         if(pipe_param->extbuffer_flag == 1){
             pipe_buffer[i].data = pipe_param->extbuffer;
         }else{
-            pipe_buffer[i].data = hal_mem_alloc_aligned(pipe_param->width * pipe_param->height * pipe_param->bpp, CAMERA_MEMORY_ALIGNMENT, MEM_LARGE);
+            pipe_buffer[i].data = hal_mem_alloc_aligned(pipe_param->width * pipe_param->height * pipe_param->bpp, CAMERA_MEMORY_ALIGNMENT, mem_type);
             LOG_DRV_DEBUG("pipe buffer alloc address 0x%x size %d\r\n", pipe_buffer[i].data, pipe_param->width * pipe_param->height * pipe_param->bpp);
         }
         if(pipe_buffer[i].data == NULL){
@@ -2084,6 +2424,13 @@ static int camera_deinit(void *priv)
         osMutexDelete(camera->mtx_id);
         camera->mtx_id = NULL;
     }
+    if (camera->pipe1_snap_buf) {
+        hal_mem_free(camera->pipe1_snap_buf);
+        camera->pipe1_snap_buf = NULL;
+    }
+    camera->pipe1_ondemand = false;
+    camera->pipe1_snap_active = false;
+    camera->pipe1_snap_done = false;
     if (camera->pipe1_buffer) {
         pipe_buffer_release(camera->pipe1_buffer, &camera->pipe1_param, &camera->pipe1_dq);
         hal_mem_free(camera->pipe1_buffer);
@@ -2146,7 +2493,8 @@ static int camera_diag_cmd(int argc, char *argv[])
            (g_camera.state.pipe2_state == PIPE_START) ? "START" : "STOP");
     printf("current_frame_id=%d (delta=%d since last diag; >0 = frame IRQ alive)\r\n",
            g_camera.current_frame_id, delta);
-    printf("vsync: p1=%lu p2=%lu\r\n",
+    printf("ondemand=%d snap_buf=%p vsync: p1=%lu p2=%lu\r\n",
+           (int)g_camera.pipe1_ondemand, g_camera.pipe1_snap_buf,
            (unsigned long)g_camera.pipe1_vsync_count, (unsigned long)g_camera.pipe2_vsync_count);
     {
         uint8_t luma = 0;

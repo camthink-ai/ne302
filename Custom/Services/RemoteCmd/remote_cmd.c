@@ -23,6 +23,7 @@
 #include "system_service.h"
 #include "device_service.h"
 #include "ai_service.h"
+#include "Services/Video/video_stream_hub.h"
 #include "wifi.h"
 #include "web_recovery.h"
 #include "mem_map.h"
@@ -447,10 +448,15 @@ static void remote_cmd_ota_quiesce_for_flash(void)
             osDelay(500);
         }
     }
-    /* Match Web OTA: only mark restored-needed when stop actually took effect. */
-    if (device_service_camera_stop() == AICAM_OK) {
-        g_rc.ota_stopped_camera = AICAM_TRUE;
-        LOG_SVC_INFO("remote_cmd OTA: camera stopped");
+    /* Match Web OTA: only stop & mark restore-needed if camera was enabled. */
+    {
+        camera_config_t cam_cfg;
+        aicam_bool_t cam_was_enabled =
+            (device_service_camera_get_config(&cam_cfg) == AICAM_OK && cam_cfg.enabled);
+        if (cam_was_enabled && device_service_camera_stop() == AICAM_OK) {
+            g_rc.ota_stopped_camera = AICAM_TRUE;
+            LOG_SVC_INFO("remote_cmd OTA: camera stopped");
+        }
     }
 }
 
@@ -1406,15 +1412,20 @@ static void remote_cmd_apply_config_live(const aicam_global_config_t *old_cfg,
             } else {
                 const image_config_t *oi = &old_cfg->device_service.image_config;
                 const image_config_t *ni = &new_cfg->device_service.image_config;
-                aicam_bool_t pipe_was_running = ai_pipeline_is_running();
-                aicam_bool_t need_pipe_restart = pipe_was_running &&
+                aicam_bool_t sensor_changed =
                     (oi->brightness != ni->brightness ||
                      oi->contrast != ni->contrast ||
                      oi->horizontal_flip != ni->horizontal_flip ||
                      oi->vertical_flip != ni->vertical_flip ||
-                     oi->aec != ni->aec);
-                if (need_pipe_restart) {
-                    (void)ai_pipeline_stop();
+                     oi->aec != ni->aec)
+                        ? AICAM_TRUE : AICAM_FALSE;
+                aicam_bool_t pipe_was_running = AICAM_FALSE;
+                if (sensor_changed) {
+                    ai_pipeline_reconfig_enter();
+                    pipe_was_running = ai_pipeline_is_running();
+                    if (pipe_was_running) {
+                        (void)ai_pipeline_stop();
+                    }
                 }
                 aicam_result_t ir = device_service_image_set_config(ni);
                 if (ir == AICAM_OK) {
@@ -1425,8 +1436,12 @@ static void remote_cmd_apply_config_live(const aicam_global_config_t *old_cfg,
                 } else {
                     remote_cmd_add_unique_str(reboot_reasons, "image_config");
                 }
-                if (need_pipe_restart) {
-                    (void)ai_pipeline_start();
+                if (sensor_changed) {
+                    if (pipe_was_running ||
+                        (video_hub_is_initialized() && video_hub_has_subscribers())) {
+                        (void)ai_pipeline_start();
+                    }
+                    ai_pipeline_reconfig_exit();
                 }
             }
         }

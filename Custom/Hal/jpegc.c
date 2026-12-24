@@ -850,8 +850,20 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
                 jpegc->enc_output_buffer_handed_out = false;
             }
 
+            /* Prefer MEM_VIDEO first on 32 MB PSRAM: during 4MP on-demand
+             * snapshot (4.73 MiB contiguous free) and 720p (5.43 MiB free),
+             * even Q=100 (up to 4.68 MiB) allocates with zero fragmentation and
+             * zero contention with MEM_LARGE. In 1080p mode MEM_VIDEO is full
+             * so this immediately falls through to MEM_LARGE. */
             uint32_t alloc_size = required_size;
-            jpegc->enc_output_buffer = (unsigned char *)hal_mem_alloc_aligned(alloc_size, 32, MEM_LARGE);
+#if MEM_VIDEO_SIZE > 0
+            jpegc->enc_output_buffer = (unsigned char *)hal_mem_alloc_aligned(alloc_size, 32, MEM_VIDEO);
+#else
+            jpegc->enc_output_buffer = NULL;
+#endif
+            if (jpegc->enc_output_buffer == NULL) {
+                jpegc->enc_output_buffer = (unsigned char *)hal_mem_alloc_aligned(alloc_size, 32, MEM_LARGE);
+            }
             if (jpegc->enc_output_buffer == NULL && alloc_size > JPEG_ENCODE_OUTPUT_BUFFER_MIN_SIZE) {
                 /* Last-resort fallback if MEM_LARGE is fragmented at Q=90-100:
                  * try 75% of heuristic size before failing OOM. */
@@ -900,8 +912,16 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
                 hal_mem_free(jpegc->dec_output_buffer);
                 jpegc->dec_output_buffer = NULL;
             }
-            jpegc->dec_output_buffer = (unsigned char *)hal_mem_alloc_aligned(jpegc->dec_params.ImageWidth * jpegc->dec_params.ImageHeight * JPEG_BYTES_PER_PIXEL(jpegc->dec_params.ChromaSubsampling), 32, MEM_LARGE);
-            LOG_DRV_DEBUG("jpegc dec output buffer addr:0x%x, size:%d \r\n", jpegc->dec_output_buffer, (uint32_t)(jpegc->dec_params.ImageWidth * jpegc->dec_params.ImageHeight * JPEG_BYTES_PER_PIXEL(jpegc->dec_params.ChromaSubsampling)));
+            size_t dec_bytes = (size_t)jpegc->dec_params.ImageWidth *
+                               (size_t)jpegc->dec_params.ImageHeight *
+                               JPEG_BYTES_PER_PIXEL(jpegc->dec_params.ChromaSubsampling);
+            jpegc->dec_output_buffer = (unsigned char *)hal_mem_alloc_aligned(dec_bytes, 32, MEM_LARGE);
+#if MEM_VIDEO_SIZE > 0
+            if (jpegc->dec_output_buffer == NULL) {
+                jpegc->dec_output_buffer = (unsigned char *)hal_mem_alloc_aligned(dec_bytes, 32, MEM_VIDEO);
+            }
+#endif
+            LOG_DRV_DEBUG("jpegc dec output buffer addr:0x%x, size:%u \r\n", jpegc->dec_output_buffer, (unsigned)dec_bytes);
             if(jpegc->dec_output_buffer == NULL){
                 ret = AICAM_ERROR_NO_MEMORY;
                 break;

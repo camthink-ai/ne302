@@ -32,8 +32,21 @@ extern "C" {
 #if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
 /* External PSRAM pool: keep below APP_EXT (56MB) to leave room for other IN_PSRAM data */
 #define MEM_EXTERNAL_SIZE   (52 * 1024 * 1024)  /* 52MB external pool */
+#define MEM_VIDEO_SIZE      0                   /* 64MB board shares MEM_LARGE */
 #else
-#define MEM_EXTERNAL_SIZE   (24 * 1024 * 1024)  /* 24MB external pool */
+/* 32MB PSRAM (28MB linker region, 24 MiB total dynamic slab budget):
+ * Isolate large contiguous video buffers (PIPE1 + H.264 VENC EWL) in a
+ * dedicated slab pool so dynamic stream resolution switches never fragment
+ * against Web/NN/MQTT allocations.
+ * Peak demand on 32MB:
+ *   - 1080p: 2x 1080p RGB565 (7.91 MiB) + 1080p VENC (4.48 MiB) = 12.39 MiB
+ *   - pipe2: 1x 4MP on-demand snapshot (7.79 MiB) + PIPE2 VENC  = ~8.00 MiB (0 B idle)
+ *   - 720p : 3x 720p RGB565 (5.27 MiB) + 720p VENC (2.01 MiB)   =  7.28 MiB
+ * Combined with trimming PSRAM-resident lwIP MEM_SIZE (1M->384K), FreeRTOS
+ * txfr_byte_pool (256K->128K), WS_FIFO_SLOTS (5->3), and reclaiming unused
+ * PSRAM linker slack, MEM_LARGE grows to 12.75 MiB (25.5 MiB total slab). */
+#define MEM_VIDEO_SIZE      ((12 * 1024 + 768) * 1024)  /* 12.75 MiB dedicated video pool */
+#define MEM_EXTERNAL_SIZE   ((12 * 1024 + 768) * 1024)  /* 12.75 MiB general external pool */
 #endif
 #define MEM_SLAB_SMALL_THRESHOLD    4096    /* Small allocation threshold */
 
@@ -41,7 +54,8 @@ extern "C" {
 typedef enum {
     MEM_FAST = 0,       /* Prefer fast internal RAM */
     MEM_LARGE,          /* Prefer large external PSRAM */
-    MEM_ANY             /* Any available memory */
+    MEM_ANY,            /* Any available memory */
+    MEM_VIDEO           /* Dedicated video DMA pool (PIPE1 + VENC); aliases MEM_LARGE when MEM_VIDEO_SIZE == 0 */
 } mem_type_t;
 
 /* Error codes */
@@ -130,6 +144,13 @@ bool hal_mem_is_internal(void *ptr);
  */
 bool hal_mem_is_external(void *ptr);
 
+/**
+ * @brief Check if pointer is from dedicated video PSRAM pool
+ * @param ptr Pointer to check
+ * @return true if from video pool, false otherwise
+ */
+bool hal_mem_is_video(void *ptr);
+
 /* Convenience macros for common allocations */
 /**
  * @brief Allocate fast memory (internal RAM)
@@ -176,6 +197,14 @@ bool hal_mem_is_external(void *ptr);
  */
 #define hal_mem_calloc_large(nmemb, size) \
     hal_mem_calloc((nmemb), (size), MEM_LARGE)
+
+/**
+ * @brief Allocate dedicated video DMA memory (PIPE1 / VENC)
+ * @param size Size to allocate
+ * @return Pointer to allocated memory, NULL on failure
+ */
+#define hal_mem_alloc_video(size) \
+    hal_mem_alloc((size), MEM_VIDEO)
 
 /* Module registration functions */
 

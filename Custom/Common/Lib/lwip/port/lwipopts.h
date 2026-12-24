@@ -145,7 +145,13 @@
 
 /* MEM_SIZE: the size of the heap memory. If the application will send
 a lot of data that needs to be copied, this should be set high. */
+#if defined(BOARD_PSRAM_SIZE) && BOARD_PSRAM_SIZE == 64
 #define MEM_SIZE                 (1024 * 1024)
+#else
+/* 32MB PSRAM: live peak under Web+WS+MQTT is ~60 KB; 384 KB keeps >6x
+ * headroom in PSRAM while returning 640 KB to MEM_LARGE. */
+#define MEM_SIZE                 (384 * 1024)
+#endif
 
 /* MEMP_NUM_PBUF: the number of memp struct pbufs. If the application
    sends a lot of data out of ROM (or other static memory), this

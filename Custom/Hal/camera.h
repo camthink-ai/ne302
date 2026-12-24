@@ -210,6 +210,10 @@ typedef struct {
     int current_frame_id;
     int skip_frame_counter;
     int startup_skip_frames;        // Configurable frames to skip on startup
+    bool pipe1_ondemand;            // True when PIPE1 uses 1-frame on-demand DCMIPP snapshot
+    uint8_t *pipe1_snap_buf;        // Currently held on-demand snapshot buffer (in MEM_VIDEO)
+    volatile bool pipe1_snap_active;// True while DCMIPP snapshot DMA is in flight
+    volatile bool pipe1_snap_done;  // Set by main_pipe_frame_event() when snapshot completes
     uint32_t pipe1_vsync_count;     // Diagnostic counter: PIPE1 VSYNC interrupts
     uint32_t pipe2_vsync_count;     // Diagnostic counter: PIPE2 VSYNC interrupts
     uint8_t pipe1_clean_waiters;    // Active CLEAN-frame waiters on PIPE1
