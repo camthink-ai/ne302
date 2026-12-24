@@ -1200,8 +1200,22 @@ static void usbd_event_ep0_in_complete_handler(uint8_t busid, uint8_t ep, uint32
                 (unsigned int)g_usbd_core[busid].ep0_data_buf_residue);
 
     if (g_usbd_core[busid].ep0_data_buf_residue != 0) {
-        /* Start sending the remain data */
-        usbd_ep_start_write(busid, USB_CONTROL_IN_EP0, g_usbd_core[busid].ep0_data_buf, g_usbd_core[busid].ep0_data_buf_residue);
+        /* Guard against short/truncated IN packets leaving ep0_data_buf
+         * misaligned for DWC2 DMA (CONFIG_USB_ALIGN_SIZE) or start_write error. */
+        if ((((uintptr_t)g_usbd_core[busid].ep0_data_buf) & (CONFIG_USB_ALIGN_SIZE - 1U)) != 0U ||
+            usbd_ep_start_write(busid, USB_CONTROL_IN_EP0, g_usbd_core[busid].ep0_data_buf, g_usbd_core[busid].ep0_data_buf_residue) < 0) {
+            USB_LOG_ERR("EP0 IN re-arm failed (buf=%p nbytes=%u rem=%u), stall\r\n",
+                        g_usbd_core[busid].ep0_data_buf,
+                        (unsigned int)nbytes,
+                        (unsigned int)g_usbd_core[busid].ep0_data_buf_residue);
+            g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+            g_usbd_core[busid].ep0_data_buf_residue = 0;
+            g_usbd_core[busid].ep0_data_buf_len = 0;
+            g_usbd_core[busid].zlp_flag = false;
+            g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+            usbd_ep_set_stall(busid, USB_CONTROL_IN_EP0);
+            return;
+        }
     } else {
         if (g_usbd_core[busid].zlp_flag == true) {
             g_usbd_core[busid].zlp_flag = false;
@@ -1283,8 +1297,23 @@ static void usbd_event_ep0_out_complete_handler(uint8_t busid, uint8_t ep, uint3
             usbd_ep_start_write(busid, USB_CONTROL_IN_EP0, NULL, 0);
 #endif
         } else {
-            /* Start reading the remain data */
-            usbd_ep_start_read(busid, USB_CONTROL_OUT_EP0, g_usbd_core[busid].ep0_data_buf, g_usbd_core[busid].ep0_data_buf_residue);
+            /* Short packet mid-control-OUT (e.g. USB cable bounce) or DMA
+             * misalignment: do not re-arm with a misaligned pointer (would trip
+             * DWC2 32-byte DMA alignment and wedge the IRQ). Reset to SETUP. */
+            if (nbytes < USB_CTRL_EP_MPS ||
+                (((uintptr_t)g_usbd_core[busid].ep0_data_buf) & (CONFIG_USB_ALIGN_SIZE - 1U)) != 0U ||
+                usbd_ep_start_read(busid, USB_CONTROL_OUT_EP0, g_usbd_core[busid].ep0_data_buf, g_usbd_core[busid].ep0_data_buf_residue) < 0) {
+                USB_LOG_ERR("EP0 OUT short/unaligned (nbytes=%u rem=%u buf=%p), stall\r\n",
+                            (unsigned int)nbytes,
+                            (unsigned int)g_usbd_core[busid].ep0_data_buf_residue,
+                            g_usbd_core[busid].ep0_data_buf);
+                g_usbd_core[busid].ep0_data_buf = g_usbd_core[busid].req_data;
+                g_usbd_core[busid].ep0_data_buf_residue = 0;
+                g_usbd_core[busid].ep0_data_buf_len = 0;
+                g_usbd_core[busid].ep0_next_state = USBD_EP0_STATE_SETUP;
+                usbd_ep_set_stall(busid, USB_CONTROL_IN_EP0);
+                return;
+            }
         }
     } else {
         /* Read out status completely, do nothing */

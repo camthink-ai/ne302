@@ -487,10 +487,11 @@ void rndis_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
     }
 
     hdr = (rndis_data_packet_t *)g_rndis_rx_data_buffer;
-    if ((hdr->MessageType != REMOTE_NDIS_PACKET_MSG) ||
+    if ((g_rndis_rx_data_buffer != g_rndis_rx_buffer) ||
+        (hdr->MessageType != REMOTE_NDIS_PACKET_MSG) ||
         (nbytes < sizeof(rndis_data_packet_t)) ||
         (nbytes < hdr->MessageLength)) {
-        usbd_rndis_start_read((uint8_t *)g_rndis_rx_data_buffer, g_rndis_rx_total_length);
+        usbd_rndis_start_read(g_rndis_rx_buffer, sizeof(g_rndis_rx_buffer));
         return;
     }
 

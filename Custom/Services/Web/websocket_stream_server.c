@@ -23,6 +23,32 @@
 
 #define MAX_CLIENTS 2
 #define MAX_FRAME_SIZE (1024 * 512)
+#define WS_HANDSHAKE_IDLE_TIMEOUT_MS  10000u  /* un-upgraded TCP/HTTP conn */
+#define WS_DRAIN_TIMEOUT_MS           3000u   /* cap is_draining on dead links */
+
+/* Per-connection lifecycle metadata stored inside mg_connection::data[].
+ * data[0] remains 'W' for upgraded WebSocket connections so existing
+ * conn->data[0] == 'W' checks stay valid. */
+typedef struct {
+    char tag;
+    uint8_t drain_armed;
+    uint8_t reserved[2];
+    uint32_t accept_tick_ms;
+    uint32_t drain_start_ms;
+} ws_conn_meta_t;
+
+_Static_assert(sizeof(ws_conn_meta_t) <= MG_DATA_SIZE,
+               "ws_conn_meta_t exceeds mg_connection::data");
+
+static void ws_conn_meta_get(const struct mg_connection *c, ws_conn_meta_t *out)
+{
+    memcpy(out, c->data, sizeof(*out));
+}
+
+static void ws_conn_meta_set(struct mg_connection *c, const ws_conn_meta_t *in)
+{
+    memcpy(c->data, in, sizeof(*in));
+}
 
  /* ==================== Web Debug Logging (see WEB_DEBUG in web_config.h) ==================== */
  /* Per-video-frame (MG_EV_WAKEUP) logs are deliberately NOT emitted: 30 fps flood. */
@@ -859,6 +885,10 @@ static void ws_stream_event_handler(struct mg_connection *c, int ev, void *ev_da
     /* Connection lifecycle logs (same purpose as web server's [CONN]):
      * who disconnected the phone - us (replace/pong-timeout) or the peer */
     if (ev == MG_EV_ACCEPT) {
+        ws_conn_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.accept_tick_ms = osKernelGetTickCount();
+        ws_conn_meta_set(c, &meta);
         WS_LOG("[WS] tcp-accept id=%lu", (unsigned long) c->id);
     }
     if (ev == MG_EV_ERROR) {
@@ -903,7 +933,8 @@ static void ws_stream_event_handler(struct mg_connection *c, int ev, void *ev_da
                 mg_ws_upgrade(c, hm, NULL);
             } else {
                 LOG_SVC_INFO("Not found: %s", hm->uri.buf);
-                mg_http_reply(c, 404, "", "Not Found\n");
+                mg_http_reply(c, 404, "Connection: close\r\n", "Not Found\n");
+                c->is_draining = 1;
             }
             break;
         }
@@ -940,6 +971,32 @@ static void ws_stream_event_handler(struct mg_connection *c, int ev, void *ev_da
             /* Drain queued frame copies once per poll tick (~20ms). Fired for
              * every connection; empty-queue calls are a cheap locked check. */
             ws_frame_fifo_drain();
+
+            /* Reap stalled un-upgraded TCP sockets and connections stuck in
+             * is_draining on a dead link (e.g. USB RNDIS unplugged while close
+             * frame is queued in send buffer). */
+            if (c->is_accepted && !c->is_listening && !c->is_closing) {
+                uint32_t now_ms = osKernelGetTickCount();
+                ws_conn_meta_t meta;
+                ws_conn_meta_get(c, &meta);
+
+                if (c->is_draining) {
+                    if (!meta.drain_armed) {
+                        meta.drain_armed = 1;
+                        meta.drain_start_ms = now_ms;
+                        ws_conn_meta_set(c, &meta);
+                    } else if ((uint32_t)(now_ms - meta.drain_start_ms) >= WS_DRAIN_TIMEOUT_MS) {
+                        WS_LOG("[WS] drain-timeout force close id=%lu send=%lu",
+                               (unsigned long) c->id, (unsigned long) c->send.len);
+                        c->is_closing = 1;
+                    }
+                } else if (!c->is_websocket) {
+                    if ((uint32_t)(now_ms - meta.accept_tick_ms) >= WS_HANDSHAKE_IDLE_TIMEOUT_MS) {
+                        WS_LOG("[WS] handshake-timeout close id=%lu", (unsigned long) c->id);
+                        c->is_closing = 1;
+                    }
+                }
+            }
             break;
         }
         case MG_EV_WS_CTL: {
@@ -1251,8 +1308,10 @@ static void ws_stream_check_pong_timeout(void) {
                             (unsigned long) g_websocket_server.clients[i].conn->id,
                             (unsigned long) time_since_ping);
 
-                // Close connection
-                ws_stream_send_close(g_websocket_server.clients[i].conn, 1000, "Pong timeout");
+                // Peer already missed pong timeout: link is dead, close
+                // immediately instead of queuing a close frame in is_draining
+                // that cannot flush over a vanished link.
+                g_websocket_server.clients[i].conn->is_closing = 1;
                 
                 // Mark as inactive
                 g_websocket_server.clients[i].is_active = AICAM_FALSE;

@@ -266,6 +266,7 @@ ping_thread(void *arg)
   s = lwip_socket(AF_INET, SOCK_RAW, IP_PROTO_ICMP);
 #endif
   if (s < 0) {
+    LWIP_DEBUGF(PING_DEBUG, ("ping: socket failed (errno %d)\r\n", errno));
     return;
   }
 

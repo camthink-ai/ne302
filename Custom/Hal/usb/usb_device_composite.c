@@ -32,6 +32,7 @@
 #include "lwip/etharp.h"
 #include "lwip/udp.h"
 #include "lwip/timeouts.h"
+#include "lwip/priv/tcp_priv.h"
 #include "chip_id_mac.h"
 #include "Log/debug.h"
 #include "u0_module.h"
@@ -465,6 +466,11 @@ static volatile uint8_t g_dev_suspended;
 #define DEV_STUCK_WINDOW_MS     20000u
 #define DEV_STUCK_UNCFG_MS      20000u
 #define DEV_STUCK_COOLDOWN_MS   60000u
+/* Grace period after USB disconnect / suspend before aborting PC-side TCP
+ * connections. Avoids dropping live sessions across brief bus resets while
+ * guaranteeing dead RNDIS sockets cannot pin lwIP's socket table after a
+ * cable pull or loose Type-C connector. */
+#define DEV_LINK_LOST_ABORT_MS  3000u
 static uint8_t g_uncfg_reset_streak;
 static uint32_t g_uncfg_reset_first_ms;
 static uint32_t g_uncfg_since_ms; /* tick when we left configured (0 = configured) */
@@ -1037,10 +1043,64 @@ static const osThreadAttr_t usb_dev_worker_attr = {
     .stack_size = sizeof(g_usb_dev_stack),
 };
 
+static void rndis_dev_abort_client_tcp(void)
+{
+    uint32_t aborted = 0;
+
+    if (!g_rndis_active || ip4_addr_isany_val(g_ud_server_ip)) {
+        return;
+    }
+
+    LOCK_TCPIP_CORE();
+    if (netif_get_by_index(rndis_dev_netif.num + 1) == &rndis_dev_netif) {
+        /* In follow-AP mode ud shares its local IP with the Wi-Fi AP netif,
+         * so match only PCBs whose remote peer is the leased USB client IP
+         * (never abort Wi-Fi hotspot clients). In custom-subnet mode no other
+         * netif shares ud's local IP, so matching local_ip also catches a PC
+         * configured with a manual static IP on the ud subnet. */
+        bool shared_local_ip = false;
+        for (struct netif *n = netif_list; n != NULL; n = n->next) {
+            if (n != &rndis_dev_netif &&
+                !ip4_addr_isany_val(*netif_ip4_addr(n)) &&
+                ip4_addr_cmp(netif_ip4_addr(n), &g_ud_server_ip)) {
+                shared_local_ip = true;
+                break;
+            }
+        }
+
+        struct tcp_pcb *pcb = tcp_active_pcbs;
+        while (pcb != NULL) {
+            struct tcp_pcb *next = pcb->next;
+            bool match = false;
+            if (IP_IS_V4_VAL(pcb->local_ip) && IP_IS_V4_VAL(pcb->remote_ip)) {
+                if (shared_local_ip) {
+                    match = ip4_addr_cmp(ip_2_ip4(&pcb->remote_ip), &g_ud_client_ip);
+                } else {
+                    match = ip4_addr_cmp(ip_2_ip4(&pcb->local_ip), &g_ud_server_ip);
+                }
+            }
+            if (match) {
+                tcp_abort(pcb);
+                aborted++;
+            }
+            pcb = next;
+        }
+    }
+    UNLOCK_TCPIP_CORE();
+
+    if (aborted > 0u) {
+        USB_DEV_DBG("[USB-DEV] link lost >%u ms: aborted %lu stale TCP conn(s)\r\n",
+                    (unsigned)DEV_LINK_LOST_ABORT_MS, (unsigned long)aborted);
+    }
+}
+
 static void usb_dev_worker(void *argument)
 {
     (void)argument;
     static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t cdc_write_buffer[CDC_CONSOLE_TX_CHUNK];
+    uint8_t link_lost_armed = 0;
+    uint8_t link_pcbs_aborted = 0;
+    uint32_t link_lost_since_ms = 0;
 
     while (g_usb_dev_thread_run) {
         /* Fast path for RNDIS rx; everything else rides the same timeout. */
@@ -1107,6 +1167,25 @@ static void usb_dev_worker(void *argument)
             }
             if ((pending & DEV_EVT_ARM_CDC) && g_dev_configured) {
                 cdc_acm_bulk_out(0, CDC_OUT_EP, 0);
+            }
+        }
+
+        /* Reclaim PC-side TCP sockets if USB stays unconfigured or suspended
+         * past the grace window (cable pull, loose Type-C, host RNDIS drop). */
+        if (g_rndis_active && (g_dev_seen_configured || g_dev_ever_configured)) {
+            if (g_dev_configured && !g_dev_suspended) {
+                link_lost_armed = 0;
+                link_pcbs_aborted = 0;
+            } else {
+                uint32_t now = HAL_GetTick();
+                if (!link_lost_armed) {
+                    link_lost_armed = 1;
+                    link_lost_since_ms = now;
+                } else if (!link_pcbs_aborted &&
+                           (uint32_t)(now - link_lost_since_ms) >= DEV_LINK_LOST_ABORT_MS) {
+                    rndis_dev_abort_client_tcp();
+                    link_pcbs_aborted = 1;
+                }
             }
         }
 
