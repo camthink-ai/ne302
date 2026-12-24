@@ -330,9 +330,9 @@ static aicam_result_t model_validation_upload_handler(http_handler_context_t* ct
     cJSON_AddStringToObject(response_json, "output_image", encoded_data);
     
     // Send response
-    response_string = cJSON_Print(response_json);
-    LOG_SVC_INFO("response_string_len: %d", strlen(response_string));
+    response_string = cJSON_PrintUnformatted(response_json);
     if (response_string) {
+        LOG_SVC_INFO("response_string_len: %u", (unsigned)strlen(response_string));
         api_response_success(ctx, response_string, "Model validation completed successfully");
         //buffer_free(response_string);
     } else {

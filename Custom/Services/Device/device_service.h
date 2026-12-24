@@ -412,6 +412,29 @@ aicam_result_t device_service_camera_set_config(const camera_config_t *config);
 aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,  aicam_bool_t need_ai_inference, nn_result_t *nn_result, uint32_t *frame_id);
 
 /**
+ * @brief Capture image with optional in-place AI-overlay JPEG generation
+ * @details Draws AI results directly onto the held PIPE1 RGB565 frame before
+ *          returning it to the camera and runs a second JPEG encode, avoiding
+ *          the 6-14 MiB JPEG decode + YCbCr->RGB565 conversion peak.
+ * @param buffer Output original JPEG buffer (free via device_service_camera_free_jpeg_buffer)
+ * @param out_len Output original JPEG length
+ * @param need_ai_inference Whether AI inference is needed
+ * @param nn_result Output AI inference result (owned snapshot; caller releases)
+ * @param frame_id Output frame ID (optional)
+ * @param need_ai_image Whether to also draw AI results on the captured frame and encode
+ * @param ai_jpeg_out Output AI-overlay JPEG buffer (optional; free via device_service_camera_free_jpeg_buffer)
+ * @param ai_jpeg_len_out Output AI-overlay JPEG length (optional)
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t device_service_camera_capture_ex(uint8_t **buffer, int *out_len,
+                                                aicam_bool_t need_ai_inference,
+                                                nn_result_t *nn_result,
+                                                uint32_t *frame_id,
+                                                aicam_bool_t need_ai_image,
+                                                uint8_t **ai_jpeg_out,
+                                                uint32_t *ai_jpeg_len_out);
+
+/**
  * @brief Fast capture image for low-power RTC wakeup
  * @details This API is consistent with device_service_camera_capture but includes device initialization.
  *          Automatically initializes camera/JPEG/light devices, loads AI model, sets pipe2 parameters.
@@ -425,6 +448,17 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,  ai
  */
 aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len, 
                                                   aicam_bool_t need_ai_inference, nn_result_t *nn_result, uint32_t *frame_id);
+
+/**
+ * @brief Fast capture image with optional in-place AI-overlay JPEG generation
+ */
+aicam_result_t device_service_camera_capture_fast_ex(uint8_t **buffer, int *out_len,
+                                                     aicam_bool_t need_ai_inference,
+                                                     nn_result_t *nn_result,
+                                                     uint32_t *frame_id,
+                                                     aicam_bool_t need_ai_image,
+                                                     uint8_t **ai_jpeg_out,
+                                                     uint32_t *ai_jpeg_len_out);
 
 /**
  * @brief Get JPEG parameters

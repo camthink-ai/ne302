@@ -27,7 +27,11 @@ extern "C" {
 #endif
 
 #define MG_ENABLE_WINSOCK     0
-#define MG_IO_SIZE            256 * 1024 
+/* 256 KB alignment made every HTTP/WS connection pin 512 KB (recv+send),
+ * costing ~3 MB for 6 browser keep-alive sockets. Use Mongoose's standard
+ * 16 KB embedded RTOS granularity; large uploads still grow up to
+ * MG_MAX_RECV_SIZE dynamically. */
+#define MG_IO_SIZE            16 * 1024
 
 #define MG_ARCH_CUSTOM 0        // User creates its own mongoose_config.h
 #define MG_ARCH_UNIX 1          // Linux, BSD, Mac, ...

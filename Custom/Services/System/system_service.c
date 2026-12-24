@@ -3898,17 +3898,20 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
      * qs_snapshot_config_t — reuse that instead of device_service_camera_get_config()
      * (which tries CAM_CMD_GET_SENSOR_PARAM and WARN-spams when the sensor
      * is not ready yet). Non-QS captures read the same flag from json_config. */
+    aicam_bool_t store_ai = AICAM_FALSE;
     {
         aicam_bool_t ai_cap = AICAM_TRUE;
         if (quick_snapshot_is_init()) {
             qs_snapshot_config_t qs_cfg;
             if (quick_snapshot_wait_config(&qs_cfg) == AICAM_OK) {
                 ai_cap = qs_cfg.ai_enabled ? AICAM_TRUE : AICAM_FALSE;
+                store_ai = qs_cfg.capture_storage_ai ? AICAM_TRUE : AICAM_FALSE;
             }
         } else {
             image_config_t img_cfg;
             if (json_config_get_device_service_image_config(&img_cfg) == AICAM_OK) {
                 ai_cap = img_cfg.ai_capture_enable;
+                store_ai = img_cfg.capture_storage_ai;
             }
         }
         if (ai_cap == AICAM_FALSE) {
@@ -3916,16 +3919,19 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         }
     }
 
-    LOG_SVC_INFO("========== Starting image capture and MQTT upload (AI: %s) ==========", 
-                 enable_ai ? "enabled" : "disabled");
+    LOG_SVC_INFO("========== Starting image capture and MQTT upload (AI: %s, store_ai: %s) ==========",
+                 enable_ai ? "enabled" : "disabled",
+                 store_ai ? "enabled" : "disabled");
 
     // Check if this is an RTC wakeup (for fast capture)
     wakeup_source_type_t wakeup_source = system_service_get_wakeup_source_type();
     aicam_bool_t requires_time_optimized_mode = system_service_requires_time_optimized_mode(wakeup_source);
 
-    // Step 1: Capture image with optional AI inference
+    // Step 1: Capture image with optional AI inference (and in-place AI overlay JPEG when store_ai is on)
     uint8_t *jpeg_buffer = NULL;
     uint8_t *jpeg_copy = NULL;
+    uint8_t *pregen_inf_jpeg = NULL;
+    uint32_t pregen_inf_jpeg_size = 0;
     int jpeg_size = 0;
     size_t jpeg_size_ret = 0;
     nn_result_t nn_result = {0};
@@ -3941,12 +3947,18 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
             if (ret == AICAM_OK && enable_ai) ret = quick_snapshot_wait_ai_result(&nn_result);
             if (ret == AICAM_OK) ret = quick_snapshot_get_frame_id(&frame_id);
         } else {
-            ret = device_service_camera_capture_fast(&jpeg_buffer, &jpeg_size, enable_ai, &nn_result, &frame_id);
+            ret = device_service_camera_capture_fast_ex(&jpeg_buffer, &jpeg_size, enable_ai, &nn_result, &frame_id,
+                                                        (store_ai && enable_ai) ? AICAM_TRUE : AICAM_FALSE,
+                                                        &pregen_inf_jpeg, &pregen_inf_jpeg_size);
         }
         step_end_time = rtc_get_uptime_ms();
         step_duration = step_end_time - step_start_time;
         
         if (ret != AICAM_OK) {
+            if (pregen_inf_jpeg) {
+                device_service_camera_free_jpeg_buffer(pregen_inf_jpeg);
+                pregen_inf_jpeg = NULL;
+            }
             LOG_SVC_ERROR("[TIMING] Step 1 FAILED (fast capture): %d (duration: %lu ms)", ret, (unsigned long)step_duration);
             g_capture_in_progress = AICAM_FALSE;
             return ret;
@@ -3955,11 +3967,17 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                      jpeg_size, (unsigned long)frame_id, (unsigned long)step_duration);
     } else {
         LOG_SVC_INFO("[TIMING] Step 1: Capturing image...");
-        ret = device_service_camera_capture(&jpeg_buffer, &jpeg_size, enable_ai, &nn_result, &frame_id);
+        ret = device_service_camera_capture_ex(&jpeg_buffer, &jpeg_size, enable_ai, &nn_result, &frame_id,
+                                               (store_ai && enable_ai) ? AICAM_TRUE : AICAM_FALSE,
+                                               &pregen_inf_jpeg, &pregen_inf_jpeg_size);
         step_end_time = rtc_get_uptime_ms();
         step_duration = step_end_time - step_start_time;
         
         if (ret != AICAM_OK) {
+            if (pregen_inf_jpeg) {
+                device_service_camera_free_jpeg_buffer(pregen_inf_jpeg);
+                pregen_inf_jpeg = NULL;
+            }
             LOG_SVC_ERROR("[TIMING] Step 1 FAILED: %d (duration: %lu ms)", ret, (unsigned long)step_duration);
             g_capture_in_progress = AICAM_FALSE;
             return ret;
@@ -4066,6 +4084,10 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                 if (ai_filtered_out) {
                     *ai_filtered_out = AICAM_TRUE;
                 }
+                if (pregen_inf_jpeg) {
+                    device_service_camera_free_jpeg_buffer(pregen_inf_jpeg);
+                    pregen_inf_jpeg = NULL;
+                }
                 if (jpeg_copy && jpeg_buffer == jpeg_copy) {
                     buffer_free(jpeg_buffer);
                 } else if (jpeg_buffer) {
@@ -4079,6 +4101,21 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                 }
                 g_capture_in_progress = AICAM_FALSE;
                 return AICAM_OK;
+            }
+        }
+
+        /* Shrink-copy out of the oversized jpegc output buffer (up to 1.5-2 MB)
+         * BEFORE waking upload_coordinator so the async upload task does not
+         * race against the oversized jpegc allocation in MEM_LARGE. Skip when
+         * pregen_inf_jpeg was generated in-place (capture_ex already compacted
+         * jpeg_buffer before the 2nd JPEG encode). */
+        if (!jpeg_copy && !pregen_inf_jpeg && jpeg_buffer && jpeg_size > 0) {
+            uint8_t *compact = (uint8_t *)buffer_calloc(1, (size_t)jpeg_size);
+            if (compact) {
+                memcpy(compact, jpeg_buffer, (size_t)jpeg_size);
+                device_service_camera_free_jpeg_buffer(jpeg_buffer);
+                jpeg_buffer = compact;
+                jpeg_copy = compact;
             }
         }
 
@@ -4122,21 +4159,32 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
             }
         }
 
-        /* "Store AI result image" toggle. When disabled, skip the bounding-box
-         * overlay JPEG entirely. Previously only the sleep/wake (quick_capture)
-         * path honored capture_storage_ai; the runtime path generated it
-         * unconditionally, so AI result images kept being saved after the user
-         * turned the switch off. */
-        image_config_t img_cfg = {0};
-        aicam_bool_t store_ai = (json_config_get_device_service_image_config(&img_cfg) == AICAM_OK)
-                                ? img_cfg.capture_storage_ai : AICAM_FALSE;
+        /* AI inference JPEG (bounding-box overlay) - prefer zero-decode copy
+         * pre-generated on the raw PIPE1 frame during capture/quick_snapshot;
+         * only fall back to decode->convert->draw->encode if unavailable. */
+        aicam_bool_t has_drawable_ai = AICAM_FALSE;
+        if (nn_result.is_valid) {
+            switch (nn_result.type) {
+                case PP_TYPE_OD:   has_drawable_ai = (nn_result.od.nb_detect > 0) ? AICAM_TRUE : AICAM_FALSE; break;
+                case PP_TYPE_MPE:  has_drawable_ai = (nn_result.mpe.nb_detect > 0) ? AICAM_TRUE : AICAM_FALSE; break;
+                case PP_TYPE_SPE:  has_drawable_ai = (nn_result.spe.nb_keypoints > 0) ? AICAM_TRUE : AICAM_FALSE; break;
+                case PP_TYPE_ISEG: has_drawable_ai = (nn_result.iseg.nb_detect > 0) ? AICAM_TRUE : AICAM_FALSE; break;
+                default:           break;
+            }
+        }
 
-        /* AI inference JPEG (bounding-box overlay) - get from quick_snapshot
-         * (pre-generated during fast capture) or generate on the fly. */
-        uint8_t *inf_jpeg = NULL;
-        uint32_t inf_jpeg_size = 0;
-        if (store_ai && enable_ai && nn_result.is_valid &&
-            (nn_result.od.nb_detect > 0 || nn_result.mpe.nb_detect > 0)) {
+        uint8_t *inf_jpeg = pregen_inf_jpeg;
+        uint32_t inf_jpeg_size = pregen_inf_jpeg_size;
+        pregen_inf_jpeg = NULL;
+        pregen_inf_jpeg_size = 0;
+
+        if (!store_ai || !enable_ai || !has_drawable_ai) {
+            if (inf_jpeg) {
+                device_service_camera_free_jpeg_buffer(inf_jpeg);
+                inf_jpeg = NULL;
+                inf_jpeg_size = 0;
+            }
+        } else if (inf_jpeg == NULL || inf_jpeg_size == 0) {
             if (quick_snapshot_is_init()) {
                 size_t sz = 0;
                 if (quick_snapshot_wait_ai_jpeg(&inf_jpeg, &sz) == AICAM_OK &&
@@ -4440,6 +4488,18 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     step_end_time = rtc_get_uptime_ms();
     step_duration = step_end_time - step_start_time;
     LOG_SVC_INFO("[TIMING] Step 3.1 COMPLETED: duration: %lu ms", (unsigned long)step_duration);
+
+    // Release the oversized jpegc output buffer (up to 2+ MB for 4MP) before
+    // MQTT/Webhook upload by shrinking into an exact-sized heap copy.
+    if (!jpeg_copy && jpeg_buffer && jpeg_size > 0) {
+        uint8_t *compact = (uint8_t *)buffer_calloc(1, (size_t)jpeg_size);
+        if (compact) {
+            memcpy(compact, jpeg_buffer, (size_t)jpeg_size);
+            device_service_camera_free_jpeg_buffer(jpeg_buffer);
+            jpeg_buffer = compact;
+            jpeg_copy = compact;
+        }
+    }
 
     // Step 4: Check MQTT connection and upload
     step_start_time = rtc_get_uptime_ms();

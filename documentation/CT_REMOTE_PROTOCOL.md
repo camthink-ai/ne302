@@ -423,7 +423,7 @@ Devices MAY advertise capabilities inside Birth (`caps`) or in response to `caps
   1. **Power Gate**: External power is permitted unconditionally; battery-powered devices below their safety threshold (e.g., `< 30%`) **MUST** reject OTA with `code: 412`.
   2. **Mutual Exclusion**: Mutually exclusive with local Web OTA; conflicts return `code: 503`.
   3. **Download Retries & Single-Slot Safety**: Transient pre-erase network errors may retry (e.g., up to 3 times), whereas non-2xx HTTP responses (`502`) and header/model/integrity errors (`422`) **MUST** fail immediately without retry. Single-slot partitions (such as AI models) MUST unload the running module prior to erasing flash and MUST NOT reload the erased partition on mid-stream failure.
-  4. **Progress Reporting**: During `writing`, report `bytes`, `total`, and `percent` inside `data` (throttled, e.g., every 5%–10%).
+  4. **Progress Reporting**: During `writing`, report `bytes`, `total`, and `percent` inside `data` (throttled by both percentage step and minimum interval, e.g., every 5%–10% and ≥ 1 s apart).
   5. **Reboot & Post-Boot Confirmation**:
      - After writing and verifying the image, persist a pending-confirmation record (`request_id`, `firmware_type`, `version`) in NVS;
      - In always-online / config mode, publish `phase: "rebooting"`, drain queued jobs and clear retain if needed (`RETAIN == 1` or `"retained": true`), then reboot; on deep-sleep fast-wakes, report `phase: "done"` and apply on the next boot;

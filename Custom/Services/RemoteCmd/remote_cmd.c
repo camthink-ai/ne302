@@ -63,6 +63,8 @@
 #define REMOTE_CMD_OTA_HTTP_TRIES 3u
 #define REMOTE_CMD_OTA_RETRY_DELAY_MS 2000u
 #define REMOTE_CMD_OTA_PROGRESS_STEP 5u  /* publish at least every N percent */
+#define REMOTE_CMD_OTA_PROGRESS_MIN_MS 1000u /* min interval between intermediate progress publishes */
+#define REMOTE_CMD_OTA_PROGRESS_MAX_MS 5000u /* slow-link heartbeat if >=1% advanced */
 #define REMOTE_CMD_OTA_HTTP_TIMEOUT_MS 180000
 #define REMOTE_CMD_OTA_RPT_WAKE_MAX 5u
 #define REMOTE_CMD_OTA_REBOOT_DELAY_MS 2000u
@@ -166,8 +168,8 @@ static void remote_cmd_load_cfg(void)
             g_rc.listen_ms = REMOTE_CMD_LISTEN_MAX_MS;
         }
     } else {
-        g_rc.enable = AICAM_FALSE;
-        g_rc.listen_ms = 3000;
+        g_rc.enable = MQTT_REMOTE_CMD_ENABLE_DEFAULT;
+        g_rc.listen_ms = MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT;
     }
 }
 
@@ -345,21 +347,35 @@ static void remote_cmd_publish_ota_progress(const remote_job_t *job,
                                            const char *phase,
                                            uint32_t written,
                                            uint32_t total,
-                                           uint32_t *last_reported_pct)
+                                           uint32_t *last_reported_pct,
+                                           uint32_t *last_reported_ms)
 {
-    if (!job || !last_reported_pct || total == 0) {
+    if (!job || !last_reported_pct || !last_reported_ms || total == 0) {
         return;
     }
     uint32_t pct = (uint32_t)((written * 100ull) / total);
     if (pct > 100u) {
         pct = 100u;
     }
-    if (pct < 100u &&
-        pct < (*last_reported_pct + REMOTE_CMD_OTA_PROGRESS_STEP) &&
-        written < total) {
-        return;
+    uint32_t now_ms = (uint32_t)rtc_get_uptime_ms();
+    aicam_bool_t is_final = (written >= total || pct >= 100u) ? AICAM_TRUE : AICAM_FALSE;
+    if (is_final) {
+        if (*last_reported_pct >= 100u) {
+            return;
+        }
+        pct = 100u;
+    } else {
+        uint32_t elapsed = now_ms - *last_reported_ms;
+        if (elapsed < REMOTE_CMD_OTA_PROGRESS_MIN_MS) {
+            return;
+        }
+        if (pct < (*last_reported_pct + REMOTE_CMD_OTA_PROGRESS_STEP) &&
+            !(pct > *last_reported_pct && elapsed >= REMOTE_CMD_OTA_PROGRESS_MAX_MS)) {
+            return;
+        }
     }
     *last_reported_pct = pct;
+    *last_reported_ms = now_ms;
 
     cJSON *extra = cJSON_CreateObject();
     if (!extra) {
@@ -2372,6 +2388,7 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
     uint32_t expected_written = write_ota_header ? package_total : payload_size;
     uint32_t written = 0;
     uint32_t last_pct = 0;
+    uint32_t last_progress_ms = (uint32_t)rtc_get_uptime_ms();
     uint32_t running_crc = 0xFFFFFFFFu;
     aicam_result_t result = AICAM_OK;
     upgrade_handle_t handle = {0};
@@ -2393,8 +2410,11 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
         }
 
         uint32_t got = 0;
+        last_pct = 0;
+        last_progress_ms = (uint32_t)rtc_get_uptime_ms();
         remote_cmd_publish_ota_progress(job, "downloading",
-                                        (uint32_t)sizeof(ota_header_t), package_total, &last_pct);
+                                        (uint32_t)sizeof(ota_header_t), package_total,
+                                        &last_pct, &last_progress_ms);
         while (got < payload_size) {
             uint32_t remain = payload_size - got;
             int want = (remain > REMOTE_CMD_READ_CHUNK) ? REMOTE_CMD_READ_CHUNK : (int)remain;
@@ -2407,7 +2427,7 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
             got += (uint32_t)rd;
             remote_cmd_publish_ota_progress(job, "downloading",
                                             (uint32_t)sizeof(ota_header_t) + got,
-                                            package_total, &last_pct);
+                                            package_total, &last_pct, &last_progress_ms);
         }
         http_client_cleanup(client);
         client = NULL;
@@ -2453,6 +2473,7 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
         }
 
         last_pct = 0;
+        last_progress_ms = (uint32_t)rtc_get_uptime_ms();
         page_pos = 0;
         while (written < expected_written) {
             uint32_t remain = expected_written - written;
@@ -2464,7 +2485,8 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
                 break;
             }
             written += (uint32_t)n;
-            remote_cmd_publish_ota_progress(job, "writing", written, expected_written, &last_pct);
+            remote_cmd_publish_ota_progress(job, "writing", written, expected_written,
+                                            &last_pct, &last_progress_ms);
         }
         if (result == AICAM_OK &&
             remote_cmd_ota_flash_flush(&handle, page_buf, &page_pos) != 0) {
@@ -2544,7 +2566,9 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
         LOG_SVC_INFO("remote_cmd OTA streaming: write_header=%d expected=%u base=0x%x",
                      (int)write_ota_header, expected_written, handle.base_offset);
         last_pct = 0;
-        remote_cmd_publish_ota_progress(job, "writing", written, expected_written, &last_pct);
+        last_progress_ms = (uint32_t)rtc_get_uptime_ms();
+        remote_cmd_publish_ota_progress(job, "writing", written, expected_written,
+                                        &last_pct, &last_progress_ms);
 
         chunk = buffer_calloc(1, REMOTE_CMD_READ_CHUNK);
         if (!chunk) {
@@ -2567,7 +2591,8 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
                 break;
             }
             written += (uint32_t)rd;
-            remote_cmd_publish_ota_progress(job, "writing", written, expected_written, &last_pct);
+            remote_cmd_publish_ota_progress(job, "writing", written, expected_written,
+                                            &last_pct, &last_progress_ms);
         }
         if (result == AICAM_OK &&
             remote_cmd_ota_flash_flush(&handle, page_buf, &page_pos) != 0) {

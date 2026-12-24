@@ -223,7 +223,8 @@ static aicam_result_t video_encoder_node_init_callback(video_node_t *node)
                   data->config.width, data->config.height, data->config.fps);
     
     data->is_initialized = AICAM_TRUE;
-    video_encoder_start_device(data);
+    /* Defer hardware encoder start (VENC EWL reference-frame allocation) until
+     * ai_pipeline_start() so idle/reconfig states keep PSRAM free of VENC buffers. */
     return AICAM_OK;
 }
 

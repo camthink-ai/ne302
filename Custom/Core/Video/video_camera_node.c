@@ -595,7 +595,7 @@ static aicam_result_t video_camera_capture_frame_zero_copy(video_camera_node_dat
         uint32_t lock_cmd = (pipe_id == 2) ? CAM_CMD_LOCK_PIPE2_BUFFER : CAM_CMD_LOCK_PIPE1_BUFFER;
         uint32_t unlock_cmd = (pipe_id == 2) ? CAM_CMD_UNLOCK_PIPE2_BUFFER : CAM_CMD_UNLOCK_PIPE1_BUFFER;
         result = device_ioctl(data->camera_dev, lock_cmd,
-                            camera_buffer_with_frame_id.buffer, 0);
+                            camera_buffer_with_frame_id.buffer, CAM_LOCK_FLAG_YIELD_TO_CLEAN);
         if (result == AICAM_OK) {
             // Call AI drawing callback to draw results on frame buffer
             aicam_result_t callback_ret = data->ai_draw_callback(data->current_buffer,
@@ -606,10 +606,11 @@ static aicam_result_t video_camera_capture_frame_zero_copy(video_camera_node_dat
             if (callback_ret != AICAM_OK) {
                 LOG_CORE_WARN("AI drawing callback failed: %d", callback_ret);
             }
-            // Unlock buffer after AI drawing
+            /* Unlock for VENC/non-clean readers while marking the frame mutated
+             * so capture CLEAN requests never pick up baked preview boxes. */
             device_ioctl(data->camera_dev, unlock_cmd,
-                        camera_buffer_with_frame_id.buffer, 0);
-        } else {
+                        camera_buffer_with_frame_id.buffer, CAM_UNLOCK_FLAG_MUTATED);
+        } else if (result != AICAM_ERROR_BUSY) {
             LOG_CORE_WARN("Failed to lock camera buffer for AI drawing: %d", result);
         }
     }

@@ -37,6 +37,7 @@
 #include "mem_map.h"
 #include "pixel_format_map.h"
 #include "u0_module.h"
+#include "ai_draw_service.h"
 
 // Note: check_double_click_timeout_stack_buffer removed - factory reset now triggered by super long press (10s) only
 
@@ -2681,9 +2682,156 @@ aicam_result_t device_service_camera_set_config(const camera_config_t *config)
     return AICAM_OK;
 }
 
+static aicam_bool_t capture_has_drawable_ai(const nn_result_t *r)
+{
+    if (!r || !r->is_valid) {
+        return AICAM_FALSE;
+    }
+    switch (r->type) {
+        case PP_TYPE_OD:   return (r->od.nb_detect > 0) ? AICAM_TRUE : AICAM_FALSE;
+        case PP_TYPE_MPE:  return (r->mpe.nb_detect > 0) ? AICAM_TRUE : AICAM_FALSE;
+        case PP_TYPE_SPE:  return (r->spe.nb_keypoints > 0) ? AICAM_TRUE : AICAM_FALSE;
+        case PP_TYPE_ISEG: return (r->iseg.nb_detect > 0) ? AICAM_TRUE : AICAM_FALSE;
+        default:           return AICAM_FALSE;
+    }
+}
+
+/* Draw AI detection overlays directly onto the already-held PIPE1 RGB565 frame
+ * and run a second JPEG encode. Avoids decoding the original JPEG back to YCbCr
+ * + converting to RGB565 (~6.9-13.6 MiB peak in MEM_LARGE on 1080p/4MP). */
+static void capture_draw_and_encode_ai_inplace(uint8_t *fb,
+                                               uint32_t fb_len,
+                                               const pipe_params_t *pipe_param,
+                                               const jpegc_params_t *jpeg_param,
+                                               const nn_result_t *nn_result,
+                                               aicam_bool_t *fb_locked,
+                                               uint8_t **orig_jpeg,
+                                               int *orig_jpeg_len,
+                                               uint8_t **ai_jpeg_out,
+                                               uint32_t *ai_jpeg_len_out)
+{
+    if (!fb || fb_len == 0 || !pipe_param || !jpeg_param || !nn_result ||
+        !fb_locked || !orig_jpeg || !*orig_jpeg || !orig_jpeg_len || *orig_jpeg_len <= 0 ||
+        !ai_jpeg_out || !ai_jpeg_len_out) {
+        return;
+    }
+
+    *ai_jpeg_out = NULL;
+    *ai_jpeg_len_out = 0;
+
+    if (!capture_has_drawable_ai(nn_result)) {
+        return;
+    }
+
+    /* Guarantee exclusive ownership of fb before mutating its pixels. In pipe2
+     * (4MP) mode nobody else reads PIPE1; in 1080p/720p mode, wait briefly for
+     * VENC to return fb if it happened to share the same frame. */
+    if (!*fb_locked) {
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (device_ioctl(g_device_service.camera_device, CAM_CMD_LOCK_PIPE1_BUFFER, fb, 0) == AICAM_OK) {
+                *fb_locked = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!*fb_locked) {
+            LOG_SVC_WARN("Capture AI draw: PIPE1 frame still shared, skipping in-place draw");
+            return;
+        }
+    }
+
+    /* Compact the original JPEG out of jpegc's oversized (up to 1.5 MB) output
+     * buffer BEFORE the 2nd SET_ENC_PARAM allocates a fresh output buffer. */
+    uint8_t *compact_orig = (uint8_t *)buffer_calloc(1, (size_t)(*orig_jpeg_len));
+    if (compact_orig) {
+        memcpy(compact_orig, *orig_jpeg, (size_t)(*orig_jpeg_len));
+        device_service_camera_free_jpeg_buffer(*orig_jpeg);
+        *orig_jpeg = compact_orig;
+    } else {
+        (void)device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_UNSHARE_ENC_BUFFER, *orig_jpeg, 0);
+    }
+
+    if (!ai_draw_is_initialized()) {
+        ai_draw_config_t draw_cfg;
+        ai_draw_get_default_config(&draw_cfg);
+        draw_cfg.image_width = pipe_param->width;
+        draw_cfg.image_height = pipe_param->height;
+        if (ai_draw_service_init(&draw_cfg) != AICAM_OK) {
+            LOG_SVC_WARN("Capture AI draw: failed to initialize AI draw service");
+            return;
+        }
+    }
+
+    /* fb was read-only by CPU during JPEG encode #1 (zero dirty cache lines).
+     * Invalidate before drawing so DMA2D writes never collide with stale clean
+     * cache lines, and invalidate after DMA2D-only draws so CPU JPEG encode #2
+     * sees all newly drawn pixels. */
+    uintptr_t inv_start = ((uintptr_t)fb) & ~((uintptr_t)31U);
+    uintptr_t inv_end = (((uintptr_t)fb) + (size_t)fb_len + 31U) & ~((uintptr_t)31U);
+    SCB_InvalidateDCache_by_Addr((uint32_t *)inv_start, (int32_t)(inv_end - inv_start));
+
+    if (ai_draw_results(fb, pipe_param->width, pipe_param->height, nn_result) != AICAM_OK) {
+        LOG_SVC_WARN("Capture AI draw: ai_draw_results failed");
+        return;
+    }
+
+    /* All ai_draw_results paths leave final pixels in PSRAM (DMA2D-only for
+     * OD/MPE/SPE; ISEG flushes CPU mask writes before DMA2D label draw). */
+    SCB_InvalidateDCache_by_Addr((uint32_t *)inv_start, (int32_t)(inv_end - inv_start));
+
+    jpegc_params_t enc_param = *jpeg_param;
+    unsigned char *raw_ai_jpeg = NULL;
+    int ai_len = 0;
+
+    jpegc_session_lock();
+    int ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_SET_ENC_PARAM,
+                           (uint8_t *)&enc_param, sizeof(jpegc_params_t));
+    if (ret == 0) {
+        ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_INPUT_ENC_BUFFER, fb, fb_len);
+        if (ret == 0) {
+            ai_len = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_OUTPUT_ENC_BUFFER,
+                                  (unsigned char *)&raw_ai_jpeg, 0);
+        }
+    }
+    jpegc_session_unlock();
+
+    if (ret != 0 || ai_len <= 0 || raw_ai_jpeg == NULL) {
+        LOG_SVC_WARN("Capture AI draw: 2nd JPEG encode failed (ret=%d len=%d)", ret, ai_len);
+        return;
+    }
+
+    /* Shrink-copy the AI JPEG out of jpegc's oversized output buffer immediately
+     * so upload_coordinator + MQTT do not contend with a 1.5 MB allocation. */
+    uint8_t *compact_ai = (uint8_t *)buffer_calloc(1, (size_t)ai_len);
+    if (compact_ai) {
+        memcpy(compact_ai, raw_ai_jpeg, (size_t)ai_len);
+        device_service_camera_free_jpeg_buffer(raw_ai_jpeg);
+        *ai_jpeg_out = compact_ai;
+    } else {
+        *ai_jpeg_out = (uint8_t *)raw_ai_jpeg;
+    }
+    *ai_jpeg_len_out = (uint32_t)ai_len;
+    LOG_SVC_INFO("Capture AI image encoded in-place: %lu bytes (zero decode)", (unsigned long)ai_len);
+}
+
 aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
                                              aicam_bool_t need_ai_inference, nn_result_t *nn_result, uint32_t *frame_id)
 {
+    return device_service_camera_capture_ex(buffer, out_len, need_ai_inference, nn_result, frame_id,
+                                            AICAM_FALSE, NULL, NULL);
+}
+
+aicam_result_t device_service_camera_capture_ex(uint8_t **buffer, int *out_len,
+                                                aicam_bool_t need_ai_inference,
+                                                nn_result_t *nn_result,
+                                                uint32_t *frame_id,
+                                                aicam_bool_t need_ai_image,
+                                                uint8_t **ai_jpeg_out,
+                                                uint32_t *ai_jpeg_len_out)
+{
+    if (ai_jpeg_out) *ai_jpeg_out = NULL;
+    if (ai_jpeg_len_out) *ai_jpeg_len_out = 0;
+
     if (!g_device_service.camera_initialized || !g_device_service.camera_device)
     {
         return AICAM_ERROR_NOT_INITIALIZED;
@@ -2698,6 +2846,7 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
     uint32_t fb_len = 0;
     uint32_t ret = 0;
     uint8_t *fb = NULL;
+    aicam_bool_t fb_locked = AICAM_FALSE;
     uint8_t *input_frame_buffer = NULL;
     uint32_t pipe2_fb_len = 0;
     aicam_bool_t light_on = AICAM_FALSE;
@@ -2763,17 +2912,14 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
     uint32_t captured_frame_id = 0;
     camera_buffer_with_frame_id_t buffer_with_id = {0};
     aicam_result_t buffer_result = AICAM_ERROR;
-    for (uint32_t attempt = 0; attempt < 3; attempt++) {
+    for (uint32_t attempt = 0; attempt < 6; attempt++) {
         buffer_result = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID,
-                                     (uint8_t *)&buffer_with_id, 0);
+                                     (uint8_t *)&buffer_with_id, CAM_GET_BUF_FLAG_CLEAN);
         if (buffer_result == AICAM_OK && buffer_with_id.buffer != NULL && buffer_with_id.size > 0) {
             break;
         }
-        /* Transient pool window (two buffers mid-write + the third locked
-         * for overlay): retry shortly instead of failing the whole capture.
-         * The GET handler already waits on the frame semaphore internally;
-         * this outer retry covers the case where the woken frame gets taken
-         * by the encoder thread first. */
+        /* Transient pool window (buffer mid-write + other locked for overlay
+         * or held by VENC, especially with 2-buffer 1080p): retry shortly. */
         osDelay(15);
     }
     if (buffer_result == AICAM_OK && buffer_with_id.buffer != NULL && buffer_with_id.size > 0) {
@@ -2782,7 +2928,8 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
         captured_frame_id = buffer_with_id.frame_id;
     } else {
         // Fallback to old method if WITH_FRAME_ID is not supported
-        fb_len = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER, (uint8_t *)&fb, 0);
+        fb_len = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER,
+                              (uint8_t *)&fb, CAM_GET_BUF_FLAG_CLEAN);
         if (fb_len <= 0 || fb == NULL)
         {
             LOG_SVC_WARN("Failed to get pipe1 buffer");
@@ -2794,6 +2941,14 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
     // Return frame ID if requested
     if (frame_id != NULL) {
         *frame_id = captured_frame_id;
+    }
+
+    /* When we will draw AI overlays in-place onto fb, claim exclusive lock
+     * immediately if unshared so preview overlay/VENC cannot race on fb. */
+    if (need_ai_image && fb != NULL) {
+        if (device_ioctl(g_device_service.camera_device, CAM_CMD_LOCK_PIPE1_BUFFER, fb, 0) == AICAM_OK) {
+            fb_locked = AICAM_TRUE;
+        }
     }
 
     if (need_ai_inference)
@@ -2863,16 +3018,35 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
         /* Owned snapshot frozen under nn mutex - caller must nn_result_release. */
         memset(nn_result, 0, sizeof(*nn_result));
         ret = nn_inference_frame_owned(input_frame_buffer, pipe2_fb_len, nn_result);
+        /* Return PIPE2 immediately so AI pipeline isn't stalled during optional 2nd encode */
+        device_ioctl(g_device_service.camera_device, CAM_CMD_RETURN_PIPE2_BUFFER, input_frame_buffer, 0);
+        input_frame_buffer = NULL;
         if (ret != AICAM_OK)
         {
             LOG_SVC_WARN("AI inference failed :%d", ret);
             result = AICAM_ERROR_INVALID_PARAM;
             goto cleanup;
         }
+
+        // 5.5 Optional in-place AI overlay JPEG directly from held PIPE1 RGB565 frame
+        if (need_ai_image && ai_jpeg_out && ai_jpeg_len_out) {
+            capture_draw_and_encode_ai_inplace(fb, fb_len, &pipe_param, &jpeg_param,
+                                               nn_result, &fb_locked,
+                                               buffer, out_len,
+                                               ai_jpeg_out, ai_jpeg_len_out);
+        }
     }
+
 
 cleanup:
     // 6. clean up and release resources
+    if (fb_locked && fb)
+    {
+        device_ioctl(g_device_service.camera_device, CAM_CMD_UNLOCK_PIPE1_BUFFER, fb,
+                     (ai_jpeg_out && *ai_jpeg_out) ? CAM_UNLOCK_FLAG_MUTATED : 0UL);
+        fb_locked = AICAM_FALSE;
+    }
+
     if (fb)
     {
         device_ioctl(g_device_service.camera_device, CAM_CMD_RETURN_PIPE1_BUFFER, fb, 0);
@@ -2938,6 +3112,21 @@ aicam_result_t device_service_camera_free_jpeg_buffer(uint8_t *buffer)
 aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len,
                                                   aicam_bool_t need_ai_inference, nn_result_t *nn_result, uint32_t *frame_id)
 {
+    return device_service_camera_capture_fast_ex(buffer, out_len, need_ai_inference, nn_result, frame_id,
+                                                 AICAM_FALSE, NULL, NULL);
+}
+
+aicam_result_t device_service_camera_capture_fast_ex(uint8_t **buffer, int *out_len,
+                                                     aicam_bool_t need_ai_inference,
+                                                     nn_result_t *nn_result,
+                                                     uint32_t *frame_id,
+                                                     aicam_bool_t need_ai_image,
+                                                     uint8_t **ai_jpeg_out,
+                                                     uint32_t *ai_jpeg_len_out)
+{
+    if (ai_jpeg_out) *ai_jpeg_out = NULL;
+    if (ai_jpeg_len_out) *ai_jpeg_len_out = 0;
+
     if (!buffer || !out_len) {
         return AICAM_ERROR_INVALID_PARAM;
     }
@@ -2951,6 +3140,7 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
     aicam_result_t result = AICAM_OK;
     uint32_t ret = 0;
     uint8_t *fb = NULL;
+    aicam_bool_t fb_locked = AICAM_FALSE;
     uint8_t *input_frame_buffer = NULL;
     uint32_t fb_len = 0;
     uint32_t pipe2_fb_len = 0;
@@ -3160,7 +3350,7 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
     uint32_t captured_frame_id = 0;
     camera_buffer_with_frame_id_t buffer_with_id = {0};
     aicam_result_t buffer_result = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID, 
-                                                 (uint8_t *)&buffer_with_id, 0);
+                                                 (uint8_t *)&buffer_with_id, CAM_GET_BUF_FLAG_CLEAN);
     if (buffer_result == AICAM_OK && buffer_with_id.buffer != NULL && buffer_with_id.size > 0) {
         fb = buffer_with_id.buffer;
         fb_len = buffer_with_id.size;
@@ -3168,7 +3358,7 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
     } else {
         // Fallback to old method if WITH_FRAME_ID is not supported
         fb_len = device_ioctl(g_device_service.camera_device, CAM_CMD_GET_PIPE1_BUFFER, 
-                              (uint8_t *)&fb, 0);
+                              (uint8_t *)&fb, CAM_GET_BUF_FLAG_CLEAN);
         if (fb_len <= 0 || fb == NULL)
         {
             LOG_SVC_WARN("[FAST] Failed to get pipe1 buffer, fb_len:%d", fb_len);
@@ -3180,6 +3370,14 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
     // Return frame ID if requested
     if (frame_id != NULL) {
         *frame_id = captured_frame_id;
+    }
+
+    /* When we will draw AI overlays in-place onto fb, claim exclusive lock
+     * immediately if unshared so preview overlay/VENC cannot race on fb. */
+    if (need_ai_image && fb != NULL) {
+        if (device_ioctl(g_device_service.camera_device, CAM_CMD_LOCK_PIPE1_BUFFER, fb, 0) == AICAM_OK) {
+            fb_locked = AICAM_TRUE;
+        }
     }
     
     uint64_t take_photo_time = rtc_get_uptime_ms();
@@ -3251,6 +3449,8 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
         /* Owned snapshot frozen under nn mutex - caller must nn_result_release. */
         memset(nn_result, 0, sizeof(*nn_result));
         ret = nn_inference_frame_owned(input_frame_buffer, pipe2_fb_len, nn_result);
+        device_ioctl(g_device_service.camera_device, CAM_CMD_RETURN_PIPE2_BUFFER, input_frame_buffer, 0);
+        input_frame_buffer = NULL;
         if (ret != AICAM_OK)
         {
             LOG_SVC_WARN("[FAST] AI inference failed: %d", ret);
@@ -3258,10 +3458,25 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
             goto cleanup;
         }
         LOG_SVC_INFO("[FAST] AI inference completed: %d detections", nn_result->od.nb_detect);
+
+        if (need_ai_image && ai_jpeg_out && ai_jpeg_len_out) {
+            capture_draw_and_encode_ai_inplace(fb, fb_len, &pipe_param, &jpeg_param,
+                                               nn_result, &fb_locked,
+                                               buffer, out_len,
+                                               ai_jpeg_out, ai_jpeg_len_out);
+        }
     }
+
 
 cleanup:
     // 12. Clean up and release resources (same as device_service_camera_capture)
+    if (fb_locked && fb)
+    {
+        device_ioctl(g_device_service.camera_device, CAM_CMD_UNLOCK_PIPE1_BUFFER, fb,
+                     (ai_jpeg_out && *ai_jpeg_out) ? CAM_UNLOCK_FLAG_MUTATED : 0UL);
+        fb_locked = AICAM_FALSE;
+    }
+
     if (fb)
     {
         device_ioctl(g_device_service.camera_device, CAM_CMD_RETURN_PIPE1_BUFFER, fb, 0);

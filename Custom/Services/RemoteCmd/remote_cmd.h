@@ -2,7 +2,7 @@
  * @file remote_cmd.h
  * @brief MQTT remote command worker (config_report/update, ota_update, reboot)
  *
- * Default-off. When remote_cmd_enable is false:
+ * Default-on (listen_ms = 0, zero-wait Retain path). When remote_cmd_enable is false:
  * - config_report / config_update / ota_update / reboot are rejected (any power mode)
  * - LP time-optimized wakes keep legacy skip-subscribe (unless ota_rpt pending)
  * - before_sleep() has no listen window when idle

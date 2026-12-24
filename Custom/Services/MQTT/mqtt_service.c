@@ -3676,31 +3676,12 @@ int mqtt_service_publish_image_with_ai(const char *topic,
         return MQTT_ERR_INVALID_STATE;
     }
     
-    // Calculate Base64 encoded size
-    uint32_t base64_len = ((image_size + 2) / 3) * 4 + 1;
-    uint32_t prefix_len = strlen("data:image/jpeg;base64,"); // TODO: use metadata->format
-    
-    
-    // Allocate buffer for Base64 encoding
-    char *base64_buffer = (char *)buffer_calloc(1, base64_len + prefix_len);
-    if (!base64_buffer) {
-        LOG_SVC_ERROR("Failed to allocate Base64 buffer (%u bytes)", base64_len);
-        return MQTT_ERR_MEM;
-    }
-    
-    // Encode image to Base64
-    int encoded_len = base64_encode_image(image_data, image_size, base64_buffer, base64_len + prefix_len, metadata->format, AICAM_TRUE);
-    if (encoded_len < 0) {
-        LOG_SVC_ERROR("Base64 encoding failed");
-        buffer_free(base64_buffer);
-        return MQTT_ERR_INVALID_ARG;
-    }
-    
-    // Create JSON object
+    // Build small JSON header first (metadata, device_info, ai_result) so we can
+    // splice Base64 directly into ONE exact-sized JSON buffer instead of holding
+    // base64_buffer + cJSON string copy + cJSON_PrintUnformatted realloc (~3-4x peak).
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         LOG_SVC_ERROR("Failed to create JSON object");
-        buffer_free(base64_buffer);
         return MQTT_ERR_MEM;
     }
     
@@ -3737,27 +3718,58 @@ int mqtt_service_publish_image_with_ai(const char *topic,
         cJSON_AddItemToObject(root, "ai_result", cJSON_CreateNull());
     }
     
-    // Add Base64 encoded image
-    cJSON_AddStringToObject(root, "image_data", base64_buffer);
-    cJSON_AddStringToObject(root, "encoding", "base64");
-    
-    // Convert to JSON string
-    char *json_str = cJSON_PrintUnformatted(root);
+    char *header_json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    buffer_free(base64_buffer);
-    
-    if (!json_str) {
+    if (!header_json) {
         LOG_SVC_ERROR("Failed to generate JSON string");
         return MQTT_ERR_MEM;
     }
-    
+    size_t hdr_len = strlen(header_json);
+    if (hdr_len < 2 || header_json[hdr_len - 1] != '}') {
+        buffer_free(header_json);
+        LOG_SVC_ERROR("Failed to generate JSON string");
+        return MQTT_ERR_MEM;
+    }
+
+    const char *img_key = (hdr_len > 2) ? ",\"image_data\":\"" : "\"image_data\":\"";
+    const char *tail_str = "\",\"encoding\":\"base64\"}";
+    uint32_t b64_max = ((image_size + 2U) / 3U) * 4U + 48U; /* covers data:application/octet-stream;base64, + NUL */
+    size_t total_cap = (hdr_len - 1U) + strlen(img_key) + b64_max + strlen(tail_str) + 1U;
+
+    char *json_str = (char *)buffer_calloc(1, total_cap);
+    if (!json_str) {
+        buffer_free(header_json);
+        LOG_SVC_ERROR("Failed to generate JSON string");
+        return MQTT_ERR_MEM;
+    }
+
+    size_t pos = 0;
+    memcpy(json_str + pos, header_json, hdr_len - 1U);
+    pos += hdr_len - 1U;
+    buffer_free(header_json);
+
+    size_t key_len = strlen(img_key);
+    memcpy(json_str + pos, img_key, key_len);
+    pos += key_len;
+
+    int encoded_len = base64_encode_image(image_data, image_size, json_str + pos, b64_max, metadata->format, AICAM_TRUE);
+    if (encoded_len < 0) {
+        LOG_SVC_ERROR("Base64 encoding failed");
+        buffer_free(json_str);
+        return MQTT_ERR_INVALID_ARG;
+    }
+    pos += (size_t)encoded_len;
+
+    size_t tail_len = strlen(tail_str);
+    memcpy(json_str + pos, tail_str, tail_len + 1U); /* includes NUL */
+    pos += tail_len;
     
     // Use default topic if not specified
     const char *publish_topic = topic ? topic : g_mqtt_service.config.data_report_topic;
     LOG_SVC_INFO("Publish topic: %s", publish_topic);
     
     LOG_SVC_INFO("Publishing image with AI result (size: %u, base64: %d, json: %u)",
-                image_size, encoded_len, (uint32_t)strlen(json_str));
+                image_size, encoded_len, (uint32_t)pos);
 
     
     // Publish

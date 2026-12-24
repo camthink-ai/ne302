@@ -850,8 +850,23 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
                 jpegc->enc_output_buffer_handed_out = false;
             }
 
-            jpegc->enc_output_buffer = (unsigned char *)hal_mem_alloc_aligned(required_size, 32, MEM_LARGE);
-            jpegc->enc_output_buffer_capacity = (jpegc->enc_output_buffer != NULL) ? required_size : 0;
+            uint32_t alloc_size = required_size;
+            jpegc->enc_output_buffer = (unsigned char *)hal_mem_alloc_aligned(alloc_size, 32, MEM_LARGE);
+            if (jpegc->enc_output_buffer == NULL && alloc_size > JPEG_ENCODE_OUTPUT_BUFFER_MIN_SIZE) {
+                /* Last-resort fallback if MEM_LARGE is fragmented at Q=90-100:
+                 * try 75% of heuristic size before failing OOM. */
+                uint32_t fallback_size = (alloc_size * 3U) / 4U;
+                if (fallback_size < JPEG_ENCODE_OUTPUT_BUFFER_MIN_SIZE) {
+                    fallback_size = JPEG_ENCODE_OUTPUT_BUFFER_MIN_SIZE;
+                }
+                jpegc->enc_output_buffer = (unsigned char *)hal_mem_alloc_aligned(fallback_size, 32, MEM_LARGE);
+                if (jpegc->enc_output_buffer != NULL) {
+                    LOG_DRV_WARN("jpegc enc output fallback %lu -> %lu bytes",
+                                 (unsigned long)alloc_size, (unsigned long)fallback_size);
+                    alloc_size = fallback_size;
+                }
+            }
+            jpegc->enc_output_buffer_capacity = (jpegc->enc_output_buffer != NULL) ? alloc_size : 0;
             if(jpegc->enc_output_buffer == NULL){
                 ret = AICAM_ERROR_NO_MEMORY;
                 break;

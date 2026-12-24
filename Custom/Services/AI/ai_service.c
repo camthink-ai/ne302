@@ -35,6 +35,9 @@
 #define PIPE2_CAPTURE_PIPE1_W 2688
 #define PIPE2_CAPTURE_PIPE1_H 1520
 
+static aicam_result_t apply_stream_params_locked_ex(const video_stream_param_t *override,
+                                                    aicam_bool_t allow_rollback,
+                                                    aicam_bool_t force_restart);
 static aicam_result_t apply_stream_params_locked(const video_stream_param_t *override);
 
 /* PIPE2 / AI-pipe geometry: loaded model_info wins over NVS. apply_stream_params
@@ -519,10 +522,23 @@ aicam_result_t ai_pipeline_start(void)
         }
     }
 
+    /* Start hardware encoder AFTER camera PIPE1 buffers are allocated so PIPE1
+     * always claims large contiguous spans in PSRAM first, and VENC follows. */
+    if (g_ai_service.encoder_node) {
+        aicam_result_t enc_result = video_encoder_node_start(g_ai_service.encoder_node);
+        if (enc_result != AICAM_OK) {
+            LOG_SVC_ERROR("Failed to start encoder device: %d", enc_result);
+            return enc_result;
+        }
+    }
+
     // Start camera pipeline
     aicam_result_t result = video_pipeline_start(g_ai_service.camera_pipeline);
     if (result != AICAM_OK) {
         LOG_SVC_ERROR("Failed to start camera pipeline: %d", result);
+        if (g_ai_service.encoder_node) {
+            (void)video_encoder_node_stop(g_ai_service.encoder_node);
+        }
         return result;
     }
 
@@ -550,6 +566,9 @@ aicam_result_t ai_pipeline_start(void)
         LOG_SVC_ERROR("Failed to start AI pipeline: %d", result);
         // Stop camera pipeline on AI pipeline failure
         video_pipeline_stop(g_ai_service.camera_pipeline);
+        if (g_ai_service.encoder_node) {
+            (void)video_encoder_node_stop(g_ai_service.encoder_node);
+        }
         g_ai_service.camera_pipeline_running = AICAM_FALSE;
         return result;
     }
@@ -597,6 +616,12 @@ aicam_result_t ai_pipeline_stop(void)
         } else {
             g_ai_service.ai_pipeline_running = AICAM_FALSE;
         }
+    }
+
+    /* Release hardware H.264 VENC reference buffers once worker threads have
+     * drained, so VENC PSRAM is released while idle or reconfiguring. */
+    if (g_ai_service.encoder_node) {
+        (void)video_encoder_node_stop(g_ai_service.encoder_node);
     }
     
     LOG_SVC_INFO("AI pipelines stopped successfully");
@@ -1573,6 +1598,13 @@ aicam_result_t ai_service_apply_stream_params(const video_stream_param_t *overri
 
 static aicam_result_t apply_stream_params_locked(const video_stream_param_t *override)
 {
+    return apply_stream_params_locked_ex(override, AICAM_TRUE, AICAM_FALSE);
+}
+
+static aicam_result_t apply_stream_params_locked_ex(const video_stream_param_t *override,
+                                                    aicam_bool_t allow_rollback,
+                                                    aicam_bool_t force_restart)
+{
     if (!g_ai_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
@@ -1586,6 +1618,30 @@ static aicam_result_t apply_stream_params_locked(const video_stream_param_t *ove
         vs = *override;
     } else if (json_config_get_video_stream_param(&vs) != AICAM_OK) {
         return AICAM_ERROR;
+    }
+
+    /* Snapshot currently active stream geometry before tearing down, so a
+     * failed reconfigure (e.g. OOM) can cleanly roll back instead of leaving
+     * the camera dead. */
+    video_stream_param_t prev_vs;
+    memset(&prev_vs, 0, sizeof(prev_vs));
+    aicam_bool_t has_prev = AICAM_FALSE;
+    if (allow_rollback && g_ai_service.camera_node && g_ai_service.encoder_node) {
+        video_camera_config_t prev_cam;
+        video_encoder_config_t prev_enc;
+        if (video_camera_node_get_config(g_ai_service.camera_node, &prev_cam) == AICAM_OK &&
+            video_encoder_node_get_config(g_ai_service.encoder_node, &prev_enc) == AICAM_OK) {
+            if (prev_cam.pipe_id == 2) {
+                prev_vs.resolution = STREAM_RES_PIPE2;
+            } else if (prev_cam.width >= 1920) {
+                prev_vs.resolution = STREAM_RES_1080P;
+            } else {
+                prev_vs.resolution = STREAM_RES_720P;
+            }
+            prev_vs.bitrate_kbps = prev_enc.bitrate;
+            prev_vs.gop_sec = (prev_enc.gop_len >= 30) ? (uint8_t)(prev_enc.gop_len / 30) : 1;
+            has_prev = AICAM_TRUE;
+        }
     }
 
     /* Resolve the stream geometry for the configured preset. PIPE2 follows the
@@ -1628,6 +1684,12 @@ static aicam_result_t apply_stream_params_locked(const video_stream_param_t *ove
 
     if (was_running) {
         ai_pipeline_stop();
+    }
+    /* Ensure hardware encoder is stopped BEFORE camera stop & set_config so
+     * VENC reference buffers are released first (preventing video_encoder_node_set_config
+     * from restarting VENC ahead of PIPE1 allocation and avoiding PSRAM fragmentation). */
+    if (g_ai_service.encoder_node) {
+        (void)video_encoder_node_stop(g_ai_service.encoder_node);
     }
     /* Pipes must be STOP for CAM_CMD_SET_PIPE1_PARAM (BUSY otherwise); the
      * camera node's stop above already hits device_stop, this makes it
@@ -1820,12 +1882,26 @@ static aicam_result_t apply_stream_params_locked(const video_stream_param_t *ove
     LOG_SVC_INFO("Stream params applied: res=%u (%ux%u pipe%u), bitrate=%ukbps, gop=%us, was_running=%d",
                  (unsigned)vs.resolution, (unsigned)w, (unsigned)h, (unsigned)pipe_id,
                  (unsigned)vs.bitrate_kbps, (unsigned)vs.gop_sec, (int)was_running);
-    if (was_running || (video_hub_is_initialized() && video_hub_has_subscribers())) {
+    if (was_running || force_restart || (video_hub_is_initialized() && video_hub_has_subscribers())) {
         /* ai_pipeline_start's self-heal restarts the (now stopped) camera
-         * device, picking up the pipe1 params set above. */
+         * device, picking up the pipe1 params set above, then starts VENC. */
         aicam_result_t result = ai_pipeline_start();
         if (result != AICAM_OK) {
             LOG_SVC_ERROR("Failed to restart pipelines after stream param change: %d", result);
+            if (g_ai_service.encoder_node) {
+                (void)video_encoder_node_stop(g_ai_service.encoder_node);
+            }
+            (void)device_service_camera_stop();
+            if (allow_rollback && has_prev &&
+                (prev_vs.resolution != vs.resolution ||
+                 prev_vs.bitrate_kbps != vs.bitrate_kbps ||
+                 prev_vs.gop_sec != vs.gop_sec)) {
+                LOG_SVC_WARN("Rolling back stream params to previous res=%u bitrate=%u gop=%u",
+                             (unsigned)prev_vs.resolution,
+                             (unsigned)prev_vs.bitrate_kbps,
+                             (unsigned)prev_vs.gop_sec);
+                (void)apply_stream_params_locked_ex(&prev_vs, AICAM_FALSE, AICAM_TRUE);
+            }
             return result;
         }
     }
@@ -3228,6 +3304,9 @@ aicam_result_t ai_single_image_inference(const model_validation_config_t *model_
 
     ret = ai_jpeg_decode(ai_jpeg_data_copy, model_validation_config->ai_image_size,
                          &ai_decode_config, &ai_raw_data, &ai_raw_size);
+    /* Input JPEG copy is no longer needed once hardware decode completes */
+    buffer_free(ai_jpeg_data_copy);
+    ai_jpeg_data_copy = NULL;
     if (ret != AICAM_OK)
     {
         LOG_SVC_ERROR("Failed to decode AI JPEG: %d", ret);
@@ -3282,6 +3361,9 @@ aicam_result_t ai_single_image_inference(const model_validation_config_t *model_
 
     ret = ai_jpeg_decode(draw_jepg_data_copy, model_validation_config->draw_image_size,
                          &draw_decode_config, &draw_raw_data, &draw_raw_size);
+    /* Input JPEG copy is no longer needed once hardware decode completes */
+    buffer_free(draw_jepg_data_copy);
+    draw_jepg_data_copy = NULL;
     if (ret != AICAM_OK)
     {
         LOG_SVC_ERROR("Failed to decode draw JPEG: %d", ret);

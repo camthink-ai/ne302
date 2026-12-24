@@ -435,9 +435,10 @@ typedef struct {
     uint16_t telemetry_batch_ms;                 // Longest a beat waits in a batch (0 = off)
     uint16_t telemetry_batch_bytes;              // Batch payload cap in bytes
 
-    /* Remote command worker (config_report/update, ota_update). Default off:
-     * enable=0 rejects those jobs in any mode and keeps LP skip-subscribe
-     * (unless ota_rpt pending). listen_ms only applies when enable=1. */
+    /* Remote command worker (config_report/update, ota_update). Default on with
+     * listen_ms=0 (zero-wait Retain path). Setting enable=0 rejects those jobs in
+     * any mode and keeps LP skip-subscribe (unless ota_rpt pending). listen_ms only
+     * applies when enable=1. */
     aicam_bool_t remote_cmd_enable;              // Gate extended remote cmds + LP subscribe
     uint32_t remote_cmd_listen_ms;               // Pre-sleep listen window (ms), enable only
 
@@ -446,6 +447,11 @@ typedef struct {
     uint32_t chunk_threshold;                    // Image size threshold to trigger chunking (bytes)
     uint32_t chunk_size;                         // Raw binary size per chunk (bytes)
 } mqtt_service_config_t;
+
+/* MQTT remote command defaults and bounds */
+#define MQTT_REMOTE_CMD_ENABLE_DEFAULT      AICAM_TRUE
+#define MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT   0u
+#define MQTT_REMOTE_CMD_LISTEN_MS_MAX       15000u
 
 /* MQTT chunked upload defaults and bounds (bytes) */
 #define MQTT_CHUNK_ENABLE_DEFAULT       AICAM_TRUE

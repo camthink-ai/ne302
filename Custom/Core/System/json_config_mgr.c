@@ -333,8 +333,8 @@
         .telemetry_batch_ms = 0,
         .telemetry_batch_bytes = MQTT_TELEMETRY_BATCH_BYTES_DEFAULT,
 
-        .remote_cmd_enable = AICAM_FALSE,
-        .remote_cmd_listen_ms = 3000,
+        .remote_cmd_enable = MQTT_REMOTE_CMD_ENABLE_DEFAULT,
+        .remote_cmd_listen_ms = MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT,
 
         .chunk_enable = MQTT_CHUNK_ENABLE_DEFAULT,
         .chunk_threshold = MQTT_CHUNK_THRESHOLD_DEFAULT,

@@ -50,8 +50,8 @@ export default function MqttModule() {
         timeout_ms: 3000,
         state_topic: '',
         effective_state_topic: '',
-        remote_cmd_enable: false,
-        remote_cmd_listen_ms: 3000,
+        remote_cmd_enable: true,
+        remote_cmd_listen_ms: 0,
         chunk_enable: true,
         chunk_threshold: 1048576,
         chunk_size: 102400,
@@ -60,7 +60,7 @@ export default function MqttModule() {
     const [advancedOpen, setAdvancedOpen] = useState(false);
     const [advDraft, setAdvDraft] = useState({
         state_topic: '',
-        remote_cmd_listen_ms: '3000',
+        remote_cmd_listen_ms: '0',
         chunk_threshold: '1048576',
         chunk_size: '102400',
         keepalive: '180',
@@ -753,7 +753,7 @@ export default function MqttModule() {
                                                       setAdvDraft(prev => ({ ...prev, remote_cmd_listen_ms: raw }));
                                                   }}
                                                   onBlur={() => {
-                                                      const v = clampInt(advDraft.remote_cmd_listen_ms, mqttConfig.advanced?.remote_cmd_listen_ms ?? 3000, 0, 15000);
+                                                      const v = clampInt(advDraft.remote_cmd_listen_ms, mqttConfig.advanced?.remote_cmd_listen_ms ?? 0, 0, 15000);
                                                       setAdvDraft(prev => ({ ...prev, remote_cmd_listen_ms: String(v) }));
                                                       setMqttConfig({
                                                           ...mqttConfig,

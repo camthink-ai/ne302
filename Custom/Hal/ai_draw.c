@@ -1,4 +1,5 @@
 #include "ai_draw.h"
+#include "stm32n6xx_hal.h"
 #include "dev_manager.h"
 #include "aicam_error.h"
 #include "mem.h"
@@ -639,6 +640,16 @@ int iseg_draw_result(iseg_draw_conf_t *iseg_conf, iseg_detect_t *result, uint32_
                             }
                         }
                     }
+
+                    /* Flush CPU-blended mask rows to PSRAM and drop dirty cache
+                     * lines before DMA2D (DRAW_CMD_PRINTF) blends the label over
+                     * the same region and before callers read fb back. */
+                    uintptr_t clean_start = ((uintptr_t)iseg_conf->p_dst +
+                                             (size_t)py_start * (size_t)img_w * 2U) & ~((uintptr_t)31U);
+                    uintptr_t clean_end = ((uintptr_t)iseg_conf->p_dst +
+                                           (size_t)(py_end + 1) * (size_t)img_w * 2U + 31U) & ~((uintptr_t)31U);
+                    SCB_CleanInvalidateDCache_by_Addr((uint32_t *)clean_start,
+                                                      (int32_t)(clean_end - clean_start));
                 }
             }
         }

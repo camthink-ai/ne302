@@ -165,9 +165,12 @@ static void qs_light_set(aicam_bool_t enable, uint32_t brightness_percent)
 static void qs_stop_camera_pipes(aicam_bool_t need_ai)
 {
     if (!s_cam_dev) return;
-    (void)device_ioctl(s_cam_dev, CAM_CMD_UNSHARE_PIPE1_BUFFER, s_main_fb, 0);
+    /* Pass arg=1: detach without allocating a replacement frame because
+     * device_stop() immediately tears down the pipes right below. Avoids a
+     * pointless extra 4MP (7.79 MiB) allocation right before teardown. */
+    (void)device_ioctl(s_cam_dev, CAM_CMD_UNSHARE_PIPE1_BUFFER, s_main_fb, 1);
     if (need_ai) {
-        (void)device_ioctl(s_cam_dev, CAM_CMD_UNSHARE_PIPE2_BUFFER, s_ai_fb, 0);
+        (void)device_ioctl(s_cam_dev, CAM_CMD_UNSHARE_PIPE2_BUFFER, s_ai_fb, 1);
     }
     device_stop(s_cam_dev);
     camera_deinit_but_not_unregister();

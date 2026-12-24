@@ -594,6 +594,7 @@ aicam_result_t device_stream_config_handler(http_handler_context_t *ctx) {
             cJSON_Delete(request_json);
             return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to get current stream parameters");
         }
+        video_stream_param_t prev_config = config;
 
         cJSON* res_item = cJSON_GetObjectItem(request_json, "resolution");
         if (res_item) {
@@ -649,6 +650,13 @@ aicam_result_t device_stream_config_handler(http_handler_context_t *ctx) {
          * Pass the just-saved values: an NVS re-read inside apply can race
          * a still-persisting field and mix new bitrate with old resolution. */
         aicam_result_t apply_result = ai_service_apply_stream_params(&config);
+        if (apply_result != AICAM_OK && apply_result != AICAM_ERROR_NOT_INITIALIZED) {
+            /* Live switch failed (e.g. OOM) and ai_service rolled back the live
+             * pipeline: revert persisted NVS config so reboot matches live state. */
+            (void)json_config_set_video_stream_param(&prev_config);
+            return api_response_error(ctx, API_ERROR_INTERNAL_ERROR,
+                                      "Failed to apply stream parameters; reverted to previous configuration");
+        }
 
         cJSON* response_json = cJSON_CreateObject();
         if (!response_json) {

@@ -107,6 +107,17 @@ typedef enum {
     CAM_CMD_IRCUT_GET,     // IR-CUT filter state: ubuf = uint8_t*, 0 = day, 1 = night, 0xFF = unavailable
 } CAM_CMD_E;
 
+/* Optional arg flags for PIPE1 buffer ioctls (0 preserves legacy behavior):
+ * - CAM_GET_BUF_FLAG_CLEAN: skip buffers mutated in-place (e.g. preview AI
+ *   overlay) and pause preview overlay locks while waiting for a clean frame.
+ * - CAM_LOCK_FLAG_YIELD_TO_CLEAN: return BUSY if a clean-frame consumer is
+ *   waiting, and wake it so capture can immediately share the clean frame.
+ * - CAM_UNLOCK_FLAG_MUTATED: mark buffer pixels mutated so CLEAN getters skip
+ *   it until DCMIPP recycles the slot. */
+#define CAM_GET_BUF_FLAG_CLEAN        1UL
+#define CAM_LOCK_FLAG_YIELD_TO_CLEAN  1UL
+#define CAM_UNLOCK_FLAG_MUTATED       1UL
+
 
 typedef enum {
     PIPE_STOP    =  0,
@@ -134,6 +145,7 @@ typedef struct {
     uint32_t frame_id;
     osThreadId_t owner_list[CAMERA_BUF_MAX_OWNERS];
     uint8_t is_locked;
+    uint8_t is_mutated;
     uint8_t owner_count;
     uint8_t return_count;
 } pipe_buffer_t;
@@ -198,6 +210,9 @@ typedef struct {
     int current_frame_id;
     int skip_frame_counter;
     int startup_skip_frames;        // Configurable frames to skip on startup
+    uint32_t pipe1_vsync_count;     // Diagnostic counter: PIPE1 VSYNC interrupts
+    uint32_t pipe2_vsync_count;     // Diagnostic counter: PIPE2 VSYNC interrupts
+    uint8_t pipe1_clean_waiters;    // Active CLEAN-frame waiters on PIPE1
     osThreadId_t camera_processId;
     camera_state_t state;
     PowerHandle pwr_handle;

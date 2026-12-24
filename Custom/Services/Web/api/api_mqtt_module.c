@@ -371,8 +371,10 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
                 cJSON_AddNumberToObject(advanced, "chunk_size",
                                         adv_cfg.chunk_size);
             } else {
-                cJSON_AddBoolToObject(advanced, "remote_cmd_enable", 0);
-                cJSON_AddNumberToObject(advanced, "remote_cmd_listen_ms", 3000);
+                cJSON_AddBoolToObject(advanced, "remote_cmd_enable",
+                                      MQTT_REMOTE_CMD_ENABLE_DEFAULT ? 1 : 0);
+                cJSON_AddNumberToObject(advanced, "remote_cmd_listen_ms",
+                                        MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT);
                 cJSON_AddBoolToObject(advanced, "chunk_enable", MQTT_CHUNK_ENABLE_DEFAULT ? 1 : 0);
                 cJSON_AddNumberToObject(advanced, "chunk_threshold", MQTT_CHUNK_THRESHOLD_DEFAULT);
                 cJSON_AddNumberToObject(advanced, "chunk_size", MQTT_CHUNK_SIZE_DEFAULT);
