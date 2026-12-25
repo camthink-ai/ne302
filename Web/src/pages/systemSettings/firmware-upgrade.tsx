@@ -6,6 +6,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import SvgIcon from '@/components/svg-icon';
 import ImportFirmware from './fireware/import-firmware';
 import ExportFirmware from './fireware/export-firmware';
+import HttpOtaSection from './fireware/http-ota-section';
 import systemApis from '@/services/api/system';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Separator } from '@/components/ui/separator';
@@ -325,6 +326,7 @@ export default function FirmwareUpgrade({
                     {i18n._('sys.system_management.export_firmware')}
                 </Button>
             </div>
+            <HttpOtaSection />
             <ImportFirmware
               isImportFirmwareDialogOpen={isImportFirmwareDialogOpen}
               setIsImportFirmwareDialogOpen={

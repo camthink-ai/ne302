@@ -5,9 +5,9 @@
 | Item | Details |
 |---|---|
 | **Protocol ID** | `CT-Remote/1` |
-| **Document Version** | `v1.0` |
+| **Document Version** | `v1.1` |
 | **Status** | Release |
-| **Release Date** | 2026-12-22 |
+| **Release Date** | 2026-12-25 |
 | **Transport** | MQTT 3.1.1 / MQTT 5.0 (UTF-8 JSON) |
 | **Target Devices** | CamThink vision and IoT terminals (always-online devices, deep-sleep wake-up devices, hybrid multi-mode devices) |
 | **Audience** | Firmware engineers, cloud platform developers, third-party system integrators |
@@ -49,7 +49,7 @@ The protocol decouples four orthogonal dimensions so integrators can combine the
 | Dimension | Available Options | Decided By | Coupling & Notes |
 |---|---|---|---|
 | **1. Dispatch Strategy** | `immediate` / `retain` / `after_uplink` / `queue+head_retain` | Integrator (overridable per command) | Any single option or mix |
-| **2. Presence Tracking** | MQTT Birth + LWT (`state` topic) / broker-native events / passive `last_seen` | Integrator + device toggle | Optional extension (off by default on deep-sleep wakes) |
+| **2. Presence Tracking** | MQTT Birth + LWT (`state` topic) / broker-native events / passive `last_seen` | Integrator + device toggle (`presence_enable`) | Optional extension (default off for legacy compatibility; always off on routine deep-sleep wakes) |
 | **3. Command & OTA Subset** | Implement per hardware capability (e.g., `ota_update` + `reboot` only) | Device declaration (`caps`); unsupported → `501` | Only envelope is mandatory |
 | **4. Config Sync Granularity** | Full JSON payload / section-filtered `sections` | Device declaration; cloud invokes on demand | Optional |
 
@@ -182,8 +182,9 @@ OTA upgrade commands (ota_update):
 |---|---|---|
 | `200` | OK | Phase succeeded (`accepted` / `downloading` / `writing` / `rebooting` / `done` / `boot_confirmed`) |
 | `400` | Bad Request | Missing required parameter or out-of-range value (e.g., OTA missing `url`, invalid `sys_clk_profile`) |
+| `403` | Forbidden | Operation explicitly disabled by device policy (e.g., `ota_update` rejected when `remote_ota_enable` is `false`) |
 | `410` | Expired | Command arrived past `expires_at` (or `issued_at + ttl_s`) |
-| `412` | Precondition Failed | Precondition not met: low battery rejecting OTA (e.g., `< 30%`), extended remote-command switch disabled, `sleep` received in always-online mode, submission locked due to pending sleep/reboot, or `capture` received on a deep-sleep fast-wake after camera shutdown |
+| `412` | Precondition Failed | Precondition not met: low battery rejecting OTA (e.g., `< 30%`), `sleep` received in always-online mode, submission locked due to pending sleep/reboot, or `capture` received on a deep-sleep fast-wake after camera shutdown |
 | `422` | Unprocessable Entity | Firmware package validation failed: invalid magic/header, CRC32/SHA256 mismatch, or `device_model` / firmware type mismatch |
 | `500` | Internal Error | Internal device failure (OOM, NVS/Flash write failure, aborted download, OTA boot rollback, etc.) |
 | `501` | Not Supported | Device does not implement this `cmd` or does not support the specified `firmware_type` |
@@ -255,7 +256,7 @@ Deep-Sleep Device (remote_cmd_listen_ms = 0)            MQTT Broker             
 
 Ideal for **always-online devices** and hybrid devices in always-online mode; works with any standard MQTT broker.
 
-- **Switch Gating**: Controlled by the device's extended remote-command toggle (e.g., `remote_cmd_enable` on NE302/NE301). **MUST be omitted (0 extra packets) on routine deep-sleep wakes and whenever the toggle is off.**
+- **Mode & Switch Gating**: In always-online (`full_speed`) and low-power config modes, standard/extended commands (`config_get`, `config_set`, `reboot`, `caps_report`) are enabled by default (just like `capture`/`sleep`). Active state-topic presence reporting (Birth, LWT, and sleep/power-mode transitions) is gated by `presence_enable` (**default `false`** for legacy compatibility): when `false`, the device omits LWT on `CONNECT` and sends **0** messages to `state_topic` on connect, disconnect, or mode switch; when `true`, full-speed mode registers LWT, publishes Birth, and emits mode-change transitions, while routine deep-sleep wakes (`sleep_wakeup`) still **MUST omit Birth & LWT (0 extra packets)**. Downlink subscription during deep-sleep wakes is controlled by `remote_cmd_enable`, and MQTT `ota_update` is independently gated globally by `remote_ota_enable` (default `false`; returns `403` when disabled).
 - **1. Register LWT in `CONNECT`** (`topic = <state_topic>`, `qos = 1`, `retain = true`, embedded in handshake with 0 extra packets):
   ```json
   { "ver": 1, "state": "offline", "reason": "lwt" }
@@ -275,9 +276,11 @@ Ideal for **always-online devices** and hybrid devices in always-online mode; wo
       "fw": "4.3.2.14",
       "connectivity": "always_online",
       "commands": ["caps_report", "capture", "sleep", "task_completed", "config_get", "config_report", "config_set", "config_update", "ota_update", "reboot", "restart"],
-      "ota_types": ["app", "web", "fsbl", "wifi", "ai_1", "ai_2"],
+      "ota_types": ["app", "web", "fsbl", "wifi", "ai"],
+      "remote_ota_enabled": true,
+      "presence_enabled": true,
       "config_schema": "ne301-full-v1",
-      "config_sections": ["log_config", "ai_debug", "power_mode_config", "device_service", "work_mode_config", "mqtt_service", "network_service", "auth_mgr", "capture_upload_config", "webhook_config", "usb_config", "video_stream_config", "ble_prov_config", "sys_clk_profile"],
+      "config_sections": ["log_config", "ai_debug", "power_mode_config", "device_info", "device_service", "usb_config", "network_service", "mqtt_service", "work_mode_config", "webhook_config", "capture_upload_config", "video_stream_config", "http_ota_config", "auth_mgr", "sys_clk_profile"],
       "features": ["ttl", "section_config", "chunked_uplink", "presence"]
     }
   }
@@ -322,11 +325,13 @@ Devices MAY advertise capabilities inside Birth (`caps`) or in response to `caps
 | `fw` | string | Running main firmware version |
 | `hw` | string | Optional hardware revision |
 | `connectivity` | string | Current connectivity model: `always_online` / `sleep_wakeup` |
-| `commands` | string[] | Supported `cmd` names (may include aliases) |
-| `ota_types` | string[] | Supported `firmware_type` values |
+| `commands` | string[] | Supported `cmd` names (may include aliases; `ota_update` is omitted when `remote_ota_enabled` is `false`) |
+| `ota_types` | string[] | Supported `firmware_type` values (empty array `[]` when `remote_ota_enabled` is `false`) |
+| `remote_ota_enabled` | bool | Optional. Whether MQTT remote `ota_update` commands are currently permitted by device policy |
+| `presence_enabled` | bool | Optional. Whether active `state`-topic Birth/LWT presence reporting is currently enabled on the device |
 | `config_schema` | string | Configuration schema identifier (e.g., `"ne301-full-v1"`, `"ct-prov-v1"`) |
 | `config_sections` | string[] | Section names supported for partial read/write under `config_schema` |
-| `features` | string[] | Capability tags such as `ttl`, `section_config`, `chunked_uplink`, `presence` |
+| `features` | string[] | Capability tags such as `ttl`, `section_config`, `chunked_uplink`, `presence` (`presence` is included only when active presence reporting is enabled) |
 
 ---
 
@@ -349,7 +354,7 @@ Devices MAY advertise capabilities inside Birth (`caps`) or in response to `caps
   }
   ```
   All `params` fields are optional: `enable_ai` (bool, run AI inference), `store_to_sd` (bool, persist locally), `chunk_size` (uint, override per-chunk raw bytes; `0` uses device default).
-- **Response**: `phase: "done"` (or `failed`); devices MAY omit `accepted` and report the terminal phase directly. Captured imagery is published to the Report Topic using the device's standard single-shot or chunked image format. If camera hardware is unavailable (e.g., closed after a deep-sleep fast-wake), return `code: 412`.
+- **Response**: `phase: "done"` (or `failed`); devices MAY omit `accepted` and report the terminal phase directly. Captured imagery is published to the Report Topic using the standard single-shot or chunked image format defined in **§8**. If camera hardware is unavailable (e.g., closed after a deep-sleep fast-wake), return `code: 412`.
 
 ### 7.3 `sleep` & `task_completed` — Sleep Release & Task Completion
 
@@ -425,13 +430,143 @@ Devices MAY advertise capabilities inside Birth (`caps`) or in response to `caps
   3. **Download Retries & Single-Slot Safety**: Transient pre-erase network errors may retry (e.g., up to 3 times), whereas non-2xx HTTP responses (`502`) and header/model/integrity errors (`422`) **MUST** fail immediately without retry. Single-slot partitions (such as AI models) MUST unload the running module prior to erasing flash and MUST NOT reload the erased partition on mid-stream failure.
   4. **Progress Reporting**: During `writing`, report `bytes`, `total`, and `percent` inside `data` (throttled by both percentage step and minimum interval, e.g., every 5%–10% and ≥ 1 s apart).
   5. **Reboot & Post-Boot Confirmation**:
-     - After writing and verifying the image, persist a pending-confirmation record (`request_id`, `firmware_type`, `version`) in NVS;
+     - After writing and verifying the image, persist a pending-confirmation record (`request_id`, `firmware_type`, `version`, and on A/B-slot platforms the target `expected_slot`) in NVS;
      - In always-online / config mode, publish `phase: "rebooting"`, drain queued jobs and clear retain if needed (`RETAIN == 1` or `"retained": true`), then reboot; on deep-sleep fast-wakes, report `phase: "done"` and apply on the next boot;
-     - On the next MQTT connection after reboot, verify the actual running version against the expected version: publish `phase: "boot_confirmed", success: true, code: 200` (with `running_version` / `data.version`) on match, or `phase: "failed", success: false, code: 500` on rollback/mismatch, then drain the outbox before clearing the NVS marker.
+     - On the next MQTT connection after reboot, verify both the active boot slot (against `expected_slot` when recorded, catching same-version A/B rollbacks) and the actual running version against the expected version: publish `phase: "boot_confirmed", success: true, code: 200` (with `running_version` / `data.version`) on match, or `phase: "failed", success: false, code: 500` on rollback/mismatch, then drain the outbox before clearing the NVS marker.
 
 ---
 
-## 8. Security & Reliability Recommendations
+## 8. Uplink Image & AI Data Format (Single-Shot, Chunked, and Metadata-Only)
+
+Business captures (scheduled, PIR/IO, manual Web, or remote `capture` commands) are published as UTF-8 JSON to the **Report Topic** (`data_report_topic`, using `data_report_qos`, `retain=0`).
+
+### 8.1 Mode Selection Rules
+
+1. **Metadata + AI Only (`report_content = 1`)**: Publishes `metadata`, `device_info`, and `ai_result` with no image payload.
+2. **Full Image Upload (`report_content = 0`, default)**:
+   - **Chunked Mode**: Triggered when `chunk_enable == true` **and** raw image byte size `image_size >= chunk_threshold` (NE302 defaults: `chunk_enable = true`, `chunk_threshold = 1048576` B [1 MB, range `1 KB–2 MB`], `chunk_size = 102400` B [100 KB raw binary before Base64, range `1 KB–512 KB`]). A per-command `capture.params.chunk_size > 0` overrides the default chunk size on the direct path; the firmware also auto-clamps `chunk_size` to fit inside `tx_buf_size` after Base64 + JSON framing (`((tx_buf_size - 2048) / 4) * 3`).
+   - **Single-Shot Mode**: Used whenever `chunk_enable == false` or `image_size < chunk_threshold`.
+
+### 8.2 Single-Shot Image Upload (Non-Chunked)
+
+One JSON message containing metadata, device snapshot, optional AI results, and a Base64 Data-URL image string (verified against live NE302 v4.3.3 output):
+
+```json
+{
+  "metadata": {
+    "image_id": "cam01_1798190698",
+    "timestamp": 1798190698,
+    "format": "jpeg",
+    "width": 1280,
+    "height": 720,
+    "size": 78236,
+    "quality": 60,
+    "trigger_type": "web"
+  },
+  "device_info": {
+    "device_name": "NE302-278C51",
+    "mac_address": "44:9f:da:27:8c:51",
+    "serial_number": "SN202500001",
+    "hardware_version": "V1.1",
+    "software_version": "4.3.3.6",
+    "power_supply_type": "full-power",
+    "battery_percent": 0,
+    "communication_type": "wifi"
+  },
+  "ai_result": {
+    "model_name": "YOLOv8 Nano Object Detection Model - COCO 80 Classes (Float32)",
+    "model_version": "1.0.0",
+    "inference_time_ms": 0,
+    "confidence_threshold": 0.4,
+    "nms_threshold": 0.5,
+    "ai_result": {
+      "type": 1,
+      "detections": [
+        { "index": 0, "class_name": "person", "confidence": 0.87, "x": 0.12, "y": 0.18, "width": 0.35, "height": 0.64 }
+      ],
+      "detection_count": 1,
+      "poses": [],
+      "pose_count": 0,
+      "type_name": "object_detection"
+    }
+  },
+  "image_data": "data:image/jpeg;base64,/9j/2wBDAA0JCgsKCA0LCgsOD...",
+  "encoding": "base64"
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `metadata` | object | Capture metadata (`image_id` e.g. `cam01_<ts>` or `cap_<ts>_<seq>`, `timestamp` in Unix seconds, `format`: `jpeg`/`png`/`bmp`/`raw`, `width`, `height`, `size` raw bytes, `quality`, `trigger_type`: `rtc`/`pir`/`web`/`remote`/`gpio`/`button`/`schedule`/`unknown`) |
+| `device_info` | object | Optional cached runtime device snapshot (`device_name`, lowercase `mac_address`, `serial_number`, `hardware_version`, `software_version`, `power_supply_type` e.g. `full-power`/`low-power`, `battery_percent`, lowercase `communication_type` e.g. `wifi`/`halow`/`cellular`/`poe`) |
+| `ai_result` | object \| `null` | AI inference summary + nested `ai_result` (`type`: `1`=object_detection, `2`=multi_pose_estimation, `3`=segmentation, `4`=classification, `5`=person_detection, `6`=single_pose_estimation, `7`=instance_segmentation, `8`=semantic_segmentation; `detections[]`, `poses[]`, `segments[]`); `null` when AI was disabled or produced no valid result. Bounding boxes (`x`, `y`, `width`, `height`) and keypoints (`x`, `y`) are normalized `[0.0, 1.0]` top-left coordinates |
+| `image_data` | string | Base64-encoded image **with RFC 2397 Data-URL prefix** (`data:image/jpeg;base64,...`); parsers SHOULD accept both prefixed Data-URLs and bare Base64 |
+| `encoding` | string | Fixed `"base64"` |
+
+### 8.3 Chunked Image Upload (`image_chunked_header` + `image_chunk`)
+
+Large images are transmitted as `1 + total_chunks` sequential messages on the same Report Topic, correlated by `image_id`:
+
+**1. Header Packet (`type = "image_chunked_header"`)** — sent first, carries `metadata`, `device_info`, and `ai_result` once:
+
+```json
+{
+  "type": "image_chunked_header",
+  "image_id": "cam01_1798190768",
+  "total_size": 73319,
+  "total_chunks": 3,
+  "chunk_size": 32768,
+  "metadata": { "...same as §8.2..." },
+  "device_info": { "...same as §8.2..." },
+  "ai_result": null
+}
+```
+
+**2. Data Chunk Packets (`type = "image_chunk"`)** — sent for `chunk_index = 0` through `total_chunks - 1`:
+
+```json
+{
+  "type": "image_chunk",
+  "image_id": "cam01_1798190768",
+  "chunk_index": 0,
+  "total_chunks": 3,
+  "chunk_size": 32768,
+  "data": "/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikx...",
+  "encoding": "base64"
+}
+```
+
+| Field | Packet | Type | Description |
+|---|---|---|---|
+| `type` | Header / Chunk | string | `"image_chunked_header"` or `"image_chunk"` |
+| `image_id` | Header / Chunk | string | Unique correlation ID shared across header and all chunks |
+| `total_size` | Header | uint32 | Complete raw binary image size in bytes |
+| `total_chunks` | Header / Chunk | uint32 | Total chunk count `ceil(total_size / chunk_size)` |
+| `chunk_size` | Header / Chunk | uint32 | Header: nominal max raw bytes per chunk; Chunk: **actual raw bytes** carried in this chunk (smaller on the final chunk) |
+| `chunk_index` | Chunk | uint32 | Zero-based chunk index (`0 .. total_chunks - 1`) |
+| `data` | Chunk | string | **Raw Base64 of this chunk's binary slice (NO `data:...;base64,` prefix)** |
+| `encoding` | Chunk | string | Fixed `"base64"` |
+
+> **Cloud Reassembly Requirements**:
+> - Decode each chunk's `data` from Base64 **independently** into raw bytes before concatenating in `chunk_index` order (`0 .. total_chunks - 1`) — **MUST NOT** concatenate Base64 strings before decoding, because intermediate chunks whose raw length is not divisible by 3 contain `=` padding.
+> - Support out-of-order chunk arrival (e.g., chunk arriving slightly ahead of header) and expire incomplete sessions after a bounded timeout (e.g., 60 s) to prevent memory leaks.
+> - Once all `total_chunks` are received, verify concatenated byte length matches `total_size` and persist alongside the header's `metadata`, `device_info`, and `ai_result`.
+
+### 8.4 Metadata + AI Only Upload (`report_content = 1`)
+
+Identical to §8.2 except `image_data` and `encoding` are omitted:
+
+```json
+{
+  "metadata": { "...same as §8.2..." },
+  "device_info": { "...same as §8.2..." },
+  "ai_result": { "...or null..." }
+}
+```
+
+---
+
+## 9. Security & Reliability Recommendations
 
 1. **Transport Encryption**: Public-internet deployments SHOULD enable MQTTS (TLS 1.2+) and HTTPS OTA downloads with certificate-chain validation; isolated private LANs may use plaintext MQTT / HTTP.
 2. **Least-Privilege Broker ACLs**: Each device credential SHOULD only be permitted to subscribe to its own Control Topic, publish to its own Report Topic and (optional) State Topic, and publish empty `retain=1` payloads to its own Control Topic to clear consumed retained commands.
@@ -441,19 +576,19 @@ Devices MAY advertise capabilities inside Birth (`caps`) or in response to `caps
 
 ---
 
-## 9. Multi-Device Capability Profiles & Integration Reference
+## 10. Multi-Device Capability Profiles & Integration Reference
 
-### 9.1 Typical Device Profiles
+### 10.1 Typical Device Profiles
 
 | Dimension | Hybrid Multi-Mode Vision (e.g., NE302 / NE301) | Pure Deep-Sleep Low-Power (e.g., NE101) | Always-Online (4G / PoE / Wi-Fi) |
 |---|---|---|---|
 | `connectivity` | Full-speed: `always_online`; Low-power: `sleep_wakeup` | Fixed `sleep_wakeup` | Fixed `always_online` |
-| Presence (Birth/LWT) | Enabled in full-speed (`state` topic); off on LP wakes | Off (0 extra state packets) | Recommended (1 Birth on connect + LWT) |
-| `ota_types` | `["app","web","fsbl","wifi","ai_1","ai_2"]` | `["app"]` | Declared per hardware layout |
+| Presence (Birth/LWT) | Optional in full-speed (`presence_enable`, default off; `state` topic when on); always off on LP wakes | Off (0 extra state packets) | Recommended (1 Birth on connect + LWT) |
+| `ota_types` | `["app","web","fsbl","wifi","ai"]` | `["app"]` | Declared per hardware layout |
 | Config Sync | Full and `sections`-filtered (`ne301-full-v1`) | Section-based recommended | Full or section-based |
 | OTA Power Gate | Reject `< 30%` on battery; allow on external power | Reject low battery; allow on external power | Exempt on mains; reject `< 30%` on battery |
 
-### 9.2 Typical Integration Paths
+### 10.2 Typical Integration Paths
 
 | Integrator Profile | Recommended Stack | Effort |
 |---|---|---|
@@ -463,8 +598,9 @@ Devices MAY advertise capabilities inside Birth (`caps`) or in response to `caps
 
 ---
 
-## 10. Revision History
+## 11. Revision History
 
 | Version | Date | Summary |
 |---|---|---|
+| `v1.1` | 2026-12-25 | Added §8 Uplink Image & AI Data Format (single-shot, chunked `image_chunked_header` + `image_chunk`, metadata-only, and `ai_result` schema); documented `presence_enable` default-off gating, `caps` permission booleans (`remote_ota_enabled` / `presence_enabled`), and A/B `expected_slot` rollback verification. |
 | `v1.0` | 2026-12-22 | Formal release of `CT-Remote/1`: unified envelopes, error codes, four dispatch strategies, deep-sleep zero-wait retain mechanism, optional Birth/LWT presence, capability discovery, and seven standard command groups. |

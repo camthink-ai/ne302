@@ -95,8 +95,10 @@ typedef struct {
     uint16_t telemetry_batch_ms;                 // Longest a beat waits in a batch (0 = off)
     uint16_t telemetry_batch_bytes;              // Batch payload cap in bytes
 
-    // Remote command & chunking advanced config (mirrored from persistent config)
+    // Remote command, presence & chunking advanced config (mirrored from persistent config)
     aicam_bool_t remote_cmd_enable;
+    aicam_bool_t remote_ota_enable;
+    aicam_bool_t presence_enable;
     uint32_t remote_cmd_listen_ms;
     aicam_bool_t chunk_enable;
     uint32_t chunk_threshold;
@@ -231,10 +233,11 @@ static aicam_result_t mqtt_client_init_ms(const ms_mqtt_config_t *config)
     }
 
     /* CT-Remote/1 non-symmetric presence LWT (aligned with Birth gating):
-     * - LOW_POWER mode (both deep-sleep wakes and LP config mode) OR remote_cmd_enable==false:
-     *   omit legacy default LWT so LWT never fires without a matching Birth.
-     * - Always-online (full_speed) with remote_cmd_enable==true: replace empty or
-     *   legacy global "aicam/status/offline" with per-device state_topic + structured LWT JSON. */
+     * - When active presence reporting is disabled (default) or in LOW_POWER
+     *   mode, omit legacy default LWT so broker never emits offline LWT.
+     * - When presence_enable is ON in always-online (full_speed), replace empty
+     *   or legacy global "aicam/status/offline" with per-device state_topic +
+     *   structured LWT JSON. */
     char derived_state_topic[MAX_TOPIC_LENGTH] = {0};
     static const char k_ct_lwt_msg[] = "{\"ver\":1,\"state\":\"offline\",\"reason\":\"lwt\"}";
     g_mqtt_service.lwt_armed = AICAM_FALSE;
@@ -245,7 +248,7 @@ static aicam_result_t mqtt_client_init_ms(const ms_mqtt_config_t *config)
             ? AICAM_TRUE : AICAM_FALSE;
     if (is_default_lwt) {
         power_mode_t pwr = system_service_get_current_power_mode();
-        if (pwr == POWER_MODE_LOW_POWER || !g_mqtt_service.config.remote_cmd_enable) {
+        if (!g_mqtt_service.config.presence_enable || pwr == POWER_MODE_LOW_POWER) {
             init_cfg.last_will.topic = NULL;
             init_cfg.last_will.msg = NULL;
             init_cfg.last_will.msg_len = 0;
@@ -1208,6 +1211,8 @@ static aicam_result_t mqtt_config_persistent_to_runtime(const mqtt_service_confi
 
     //copy advanced configuration
     runtime->remote_cmd_enable = persistent->remote_cmd_enable;
+    runtime->remote_ota_enable = persistent->remote_ota_enable;
+    runtime->presence_enable = persistent->presence_enable;
     runtime->remote_cmd_listen_ms = persistent->remote_cmd_listen_ms;
     runtime->chunk_enable = persistent->chunk_enable;
     runtime->chunk_threshold = persistent->chunk_threshold;
@@ -1255,6 +1260,8 @@ static aicam_result_t mqtt_config_runtime_to_persistent(const mqtt_service_exten
 
     //copy advanced configuration
     persistent->remote_cmd_enable = runtime->remote_cmd_enable;
+    persistent->remote_ota_enable = runtime->remote_ota_enable;
+    persistent->presence_enable = runtime->presence_enable;
     persistent->remote_cmd_listen_ms = runtime->remote_cmd_listen_ms;
     persistent->chunk_enable = runtime->chunk_enable;
     persistent->chunk_threshold = runtime->chunk_threshold;
@@ -2457,6 +2464,8 @@ aicam_result_t mqtt_service_get_advanced_config(mqtt_service_advanced_config_t *
         return AICAM_ERROR_NOT_INITIALIZED;
     }
     config->remote_cmd_enable = g_mqtt_service.config.remote_cmd_enable;
+    config->remote_ota_enable = g_mqtt_service.config.remote_ota_enable;
+    config->presence_enable = g_mqtt_service.config.presence_enable;
     config->remote_cmd_listen_ms = g_mqtt_service.config.remote_cmd_listen_ms;
     config->chunk_enable = g_mqtt_service.config.chunk_enable;
     config->chunk_threshold = g_mqtt_service.config.chunk_threshold;
@@ -2473,6 +2482,8 @@ aicam_result_t mqtt_service_set_advanced_config(const mqtt_service_advanced_conf
         return AICAM_ERROR_NOT_INITIALIZED;
     }
     g_mqtt_service.config.remote_cmd_enable = config->remote_cmd_enable ? AICAM_TRUE : AICAM_FALSE;
+    g_mqtt_service.config.remote_ota_enable = config->remote_ota_enable ? AICAM_TRUE : AICAM_FALSE;
+    g_mqtt_service.config.presence_enable = config->presence_enable ? AICAM_TRUE : AICAM_FALSE;
     g_mqtt_service.config.remote_cmd_listen_ms =
         (config->remote_cmd_listen_ms > 15000u) ? 15000u : config->remote_cmd_listen_ms;
     g_mqtt_service.config.chunk_enable = config->chunk_enable ? AICAM_TRUE : AICAM_FALSE;
@@ -2502,6 +2513,8 @@ void mqtt_service_reload_advanced_config(void)
     if (json_config_get_mqtt_service_config(persist) == AICAM_OK) {
         mqtt_service_advanced_config_t adv = {
             .remote_cmd_enable = persist->remote_cmd_enable,
+            .remote_ota_enable = persist->remote_ota_enable,
+            .presence_enable = persist->presence_enable,
             .remote_cmd_listen_ms = persist->remote_cmd_listen_ms,
             .chunk_enable = persist->chunk_enable,
             .chunk_threshold = persist->chunk_threshold,
@@ -2919,7 +2932,8 @@ static int mqtt_status_cmd(int argc, char* argv[])
         g_mqtt_service.config.data_report_qos);
     char eff_st[MAX_TOPIC_LENGTH] = {0};
     (void)mqtt_service_get_state_topic(eff_st, sizeof(eff_st));
-    printf("State: %s (custom=%s, QoS: %d)\r\n", eff_st,
+    printf("State: %s (presence=%s, custom=%s, QoS: %d)\r\n", eff_st,
+        g_mqtt_service.config.presence_enable ? "Enabled" : "Disabled",
         g_mqtt_service.config.status_topic[0] ? g_mqtt_service.config.status_topic : "<auto>",
         g_mqtt_service.config.status_qos);
     
@@ -3809,16 +3823,16 @@ int mqtt_service_publish_ai_result(const char *topic,
         cJSON_AddItemToObject(root, "metadata", meta_json);
     }
     
-    //Add device info
+    // Add cached device info (matches single-shot/chunked upload, avoids storage scan)
     device_info_config_t *device_info = (device_info_config_t *)buffer_calloc(1, sizeof(device_info_config_t));
     if (device_info) {
-        if (device_service_get_info(device_info) == AICAM_OK) {
+        if (device_service_get_cached_info(device_info) == AICAM_OK) {
             cJSON *device_json = create_device_info_json(device_info);
             if (device_json) {
                 cJSON_AddItemToObject(root, "device_info", device_json);
             }
         } else {
-            LOG_SVC_WARN("Failed to get device information, reporting without it");
+            LOG_SVC_WARN("Failed to get cached device information, reporting without it");
         }
         buffer_free(device_info);
     }
@@ -4215,6 +4229,12 @@ aicam_result_t mqtt_service_get_state_topic(char *out, size_t out_len)
 aicam_bool_t mqtt_service_is_lwt_armed(void)
 {
     return g_mqtt_service.lwt_armed;
+}
+
+aicam_bool_t mqtt_service_is_presence_enabled(void)
+{
+    return (g_mqtt_service.initialized && g_mqtt_service.config.presence_enable)
+               ? AICAM_TRUE : AICAM_FALSE;
 }
 
 static aicam_bool_t mqtt_build_topics(const char *mac_str, mqtt_service_config_t *cfg)
@@ -4836,9 +4856,12 @@ static aicam_result_t mqtt_control_cmd_send_response(const mqtt_control_cmd_t *c
         } else if (result == AICAM_ERROR_INVALID_PARAM) {
             code = 400;
             msg = "Invalid parameter";
+        } else if (result == AICAM_ERROR_PERMISSION) {
+            code = 403;
+            msg = "Remote OTA is disabled";
         } else if (result == AICAM_ERROR_INVALID_STATE) {
             code = 412;
-            msg = "Precondition failed or remote_cmd disabled";
+            msg = "Precondition failed or wake subscribe disabled";
         } else {
             code = 500;
         }

@@ -2,10 +2,11 @@
  * @file remote_cmd.h
  * @brief MQTT remote command worker (config_report/update, ota_update, reboot)
  *
- * Default-on (listen_ms = 0, zero-wait Retain path). When remote_cmd_enable is false:
- * - config_report / config_update / ota_update / reboot are rejected (any power mode)
- * - LP time-optimized wakes keep legacy skip-subscribe (unless ota_rpt pending)
- * - before_sleep() has no listen window when idle
+ * Full-speed / config mode: extended commands (config_get/set, reboot, caps_report,
+ * Birth/LWT) are always active by default (matching capture / sleep).
+ * - remote_cmd_enable gates ONLY low-power fast-wake downlink subscription and
+ *   the pre-sleep listen window (listen_ms, default 0 = zero-wait Retain path).
+ * - remote_ota_enable globally gates MQTT ota_update (default false).
  * OTA boot_confirmed may still publish via try_boot_report() when ota_rpt pending.
  */
 
@@ -30,12 +31,16 @@ service_state_t remote_cmd_get_state(void);
 /** Reload enable/listen_ms from MQTT JSON config (after web/MQTT config save). */
 void remote_cmd_reload_config(void);
 
-/** True when remote_cmd_enable is set in config. */
+/** True when low-power wake downlink subscribe (remote_cmd_enable) is set. */
 aicam_bool_t remote_cmd_is_enabled(void);
 
+/** True when MQTT remote OTA (remote_ota_enable) is allowed globally. */
+aicam_bool_t remote_cmd_is_ota_enabled(void);
+
 /**
- * Subscribe gate for MQTT CONNECTED: enable OR pending OTA boot report.
- * When both false, caller keeps legacy time-optimized skip-subscribe behavior.
+ * Subscribe gate for LP time-optimized MQTT CONNECTED wakes: returns true when
+ * remote_cmd_enable (LP wake subscribe) is enabled. Full-speed / config modes
+ * always subscribe independently of this gate.
  */
 aicam_bool_t remote_cmd_should_subscribe(void);
 

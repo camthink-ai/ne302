@@ -22,6 +22,7 @@
 #include "upload_coordinator.h"
 #include "ble_prov_service.h"
 #include "remote_cmd.h"
+#include "http_ota_service.h"
 #include "Services/Video/video_stream_hub.h"
 #include "cmsis_os2.h"
 
@@ -320,6 +321,21 @@ static const service_module_t g_service_registry[] = {
         .required_in_low_power = AICAM_FALSE,
         .depends_on = {"communication_service"},   // BLE rides on the Wi-Fi chip
         .depends_count = 1
+    },
+    {
+        .name = "http_ota_service",
+        .state = SERVICE_STATE_UNINITIALIZED,
+        .init_func = http_ota_service_init,
+        .start_func = http_ota_service_start,
+        .stop_func = http_ota_service_stop,
+        .deinit_func = http_ota_service_deinit,
+        .get_state_func = http_ota_service_get_state,
+        .config = NULL,
+        .auto_start = AICAM_TRUE,
+        .init_priority = 13,
+        .required_in_low_power = AICAM_TRUE,
+        .depends_on = {},
+        .depends_count = 0
     }
 };
 
@@ -700,14 +716,19 @@ aicam_result_t service_start(void)
      * that only need essential services (RTC/PIR/Button short/IO). For
      * OTHER / BUTTON_LONG (AP enable) the full service stack - including
      * web - must come up, so we never skip communication there. */
-    aicam_bool_t need_network = upload_coordinator_needs_network();
+    aicam_bool_t upload_need_network = upload_coordinator_needs_network();
+    aicam_bool_t need_network = upload_need_network;
     aicam_bool_t essential_only = system_service_requires_only_essential_services(current_wakeup_source);
-    /* OTA boot_confirmed must bring MQTT up even if upload would skip — but
-     * only on LP essential-only wakes that would otherwise skip networking, so
-     * full-speed boots or already-networked wakes never consume wake_tries. */
-    if (current_power_mode == POWER_MODE_LOW_POWER && essential_only && !need_network &&
-        remote_cmd_ota_pending_should_wake()) {
-        need_network = AICAM_TRUE;
+    /* OTA boot_confirmed / scheduled HTTP OTA must bring networking up even if
+     * capture upload would skip — only on LP essential-only wakes that would
+     * otherwise skip networking, so full-speed boots or already-networked wakes
+     * never consume wake_tries. */
+    if (current_power_mode == POWER_MODE_LOW_POWER && essential_only && !need_network) {
+        if (remote_cmd_ota_pending_should_wake() ||
+            (current_wakeup_source == WAKEUP_SOURCE_RTC &&
+             http_ota_service_needs_network_this_wake())) {
+            need_network = AICAM_TRUE;
+        }
     }
     aicam_bool_t skip_network_services =
         (current_power_mode == POWER_MODE_LOW_POWER) && essential_only && !need_network;
@@ -722,12 +743,10 @@ aicam_result_t service_start(void)
 
     /* Wake-capture netif restriction: on the low-power wake-capture path (not
      * skipping network, essential-only), if the capture-upload config names a
-     * specific upload netif, bring up only that one. For "default" upload
-     * network (req == NONE) we keep the full path: ALL auto_start_* netifs init
-     * - only after init do we know which are actually present/plugged in, and
-     * the connection decision picks among them. Full-speed boots and skip-
-     * network wakes also leave it at default (all). */
-    if (!skip_network_services && essential_only &&
+     * specific upload netif, bring up only that one. For pure OTA wakes (where
+     * upload_need_network == FALSE), keep default comm priority so OTA uses
+     * whichever uplink is available. */
+    if (!skip_network_services && essential_only && upload_need_network &&
         current_power_mode == POWER_MODE_LOW_POWER) {
         communication_type_t req = upload_coordinator_get_required_comm_type();
         if (req != COMM_TYPE_NONE) {
@@ -1412,6 +1431,7 @@ void service_debug_register_commands(void)
     for (int i = 0; i < sizeof(service_debug_cmd_table) / sizeof(service_debug_cmd_table[0]); i++) {
         debug_register_commands(&service_debug_cmd_table[i], 1);
     }
+    http_ota_register_debug_commands();
 }
 #else
 void service_debug_register_commands(void) {}

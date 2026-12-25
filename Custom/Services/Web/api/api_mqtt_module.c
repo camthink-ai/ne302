@@ -362,6 +362,10 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
             if (mqtt_service_get_advanced_config(&adv_cfg) == AICAM_OK) {
                 cJSON_AddBoolToObject(advanced, "remote_cmd_enable",
                                       adv_cfg.remote_cmd_enable ? 1 : 0);
+                cJSON_AddBoolToObject(advanced, "remote_ota_enable",
+                                      adv_cfg.remote_ota_enable ? 1 : 0);
+                cJSON_AddBoolToObject(advanced, "presence_enable",
+                                      adv_cfg.presence_enable ? 1 : 0);
                 cJSON_AddNumberToObject(advanced, "remote_cmd_listen_ms",
                                         adv_cfg.remote_cmd_listen_ms);
                 cJSON_AddBoolToObject(advanced, "chunk_enable",
@@ -373,6 +377,10 @@ static aicam_result_t mqtt_config_get_handler(http_handler_context_t* ctx)
             } else {
                 cJSON_AddBoolToObject(advanced, "remote_cmd_enable",
                                       MQTT_REMOTE_CMD_ENABLE_DEFAULT ? 1 : 0);
+                cJSON_AddBoolToObject(advanced, "remote_ota_enable",
+                                      MQTT_REMOTE_OTA_ENABLE_DEFAULT ? 1 : 0);
+                cJSON_AddBoolToObject(advanced, "presence_enable",
+                                      MQTT_PRESENCE_ENABLE_DEFAULT ? 1 : 0);
                 cJSON_AddNumberToObject(advanced, "remote_cmd_listen_ms",
                                         MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT);
                 cJSON_AddBoolToObject(advanced, "chunk_enable", MQTT_CHUNK_ENABLE_DEFAULT ? 1 : 0);
@@ -572,6 +580,9 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
     /* Advanced: keepalive / socket timeout / remote_cmd / chunking */
     cJSON *advanced = cJSON_GetObjectItem(request_json, "advanced");
     aicam_bool_t advanced_hot_changed = AICAM_FALSE;
+    aicam_bool_t presence_turned_off = AICAM_FALSE;
+    char pre_change_state_topic[MAX_TOPIC_LENGTH] = {0};
+    (void)mqtt_service_get_state_topic(pre_change_state_topic, sizeof(pre_change_state_topic));
     mqtt_service_advanced_config_t adv_cfg;
     aicam_bool_t have_adv =
         (mqtt_service_get_advanced_config(&adv_cfg) == AICAM_OK) ? AICAM_TRUE : AICAM_FALSE;
@@ -606,8 +617,27 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
                 if (adv_cfg.remote_cmd_enable != en) {
                     adv_cfg.remote_cmd_enable = en;
                     advanced_hot_changed = AICAM_TRUE;
-                    /* Birth/LWT registration on CONNECT is gated by remote_cmd_enable;
-                     * command gating applies live, while broker LWT/Birth refresh on reconnect. */
+                }
+            }
+            cJSON *rc_ota = cJSON_GetObjectItem(advanced, "remote_ota_enable");
+            if (rc_ota && cJSON_IsBool(rc_ota)) {
+                aicam_bool_t en = cJSON_IsTrue(rc_ota) ? AICAM_TRUE : AICAM_FALSE;
+                if (adv_cfg.remote_ota_enable != en) {
+                    adv_cfg.remote_ota_enable = en;
+                    advanced_hot_changed = AICAM_TRUE;
+                }
+            }
+            cJSON *pres_en = cJSON_GetObjectItem(advanced, "presence_enable");
+            if (pres_en && cJSON_IsBool(pres_en)) {
+                aicam_bool_t en = cJSON_IsTrue(pres_en) ? AICAM_TRUE : AICAM_FALSE;
+                if (adv_cfg.presence_enable != en) {
+                    if (adv_cfg.presence_enable && !en) {
+                        presence_turned_off = AICAM_TRUE;
+                    }
+                    adv_cfg.presence_enable = en;
+                    advanced_hot_changed = AICAM_TRUE;
+                    /* Changing presence_enable adds/removes LWT on CONNECT and
+                     * emits/clears Birth, so MQTT must reconnect. */
                     connection_config_changed = AICAM_TRUE;
                 }
             }
@@ -897,6 +927,11 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set MQTT base configuration");
     }
 
+    if (presence_turned_off && mqtt_service_is_connected() && pre_change_state_topic[0] != '\0') {
+        /* Clear any stale retained Birth message on the broker before turning presence OFF. */
+        (void)mqtt_service_publish(pre_change_state_topic, (const uint8_t *)"", 0, 1, 1);
+    }
+
     if (have_adv && advanced_hot_changed) {
         remote_cmd_reload_config();
     }
@@ -909,8 +944,8 @@ static aicam_result_t mqtt_config_set_handler(http_handler_context_t* ctx)
     
     /* Reconnect needed when broker identity/auth/TLS/keepalive/outbox/presence change,
      * or when receive/report/state topics/QoS change (re-subscribe / LWT refresh).
-     * remote_cmd_listen_ms and chunk_* take effect without MQTT reconnect;
-     * remote_cmd_enable applies command gating live and flags reconnect for Birth/LWT. */
+     * remote_cmd_enable, remote_ota_enable, remote_cmd_listen_ms and chunk_*
+     * all hot-apply without MQTT reconnect. */
     aicam_bool_t reconnect_needed =
         (connection_config_changed || topic_config_changed) ? AICAM_TRUE : AICAM_FALSE;
     cJSON_AddBoolToObject(response_json, "connection_config_changed",

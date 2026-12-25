@@ -46,14 +46,15 @@ extern "C" {
 #define OS04C10_BAYER_PATTERN      0 /* From ISP definition RGGB / TODO comnon enumeration in camera */
 #define OS04C10_COLOR_DEPTH        10 /* in bits */
 #define OS04C10_GAIN_MIN           (0 * 1000)
-/* Application cap, not the sensor limit: the OS04C10 can reach 72 dB, but on
- * the NE301 PIR board the resolved image above 20 dB is visibly noisy (field
- * test 12-04: dusk and night both look right at 20 dB). The AE reads this
- * through ISP_SensorInfoTypeDef.gain_max, and the web manual-gain range is
- * generated from the same field, so this single line caps both. Increase it
- * (e.g. 24 dB) if a night scene turns out too dark. */
-#define OS04C10_GAIN_MAX           (20 * 1000)
-#define OS04C10_GAIN_DEFAULT       (20 * 1000)
+/* Application cap, not the sensor limit: the OS04C10 can reach 72 dB, while
+ * its pure analog gain ceiling is 15.5x (23.81 dB, OS04C10_MAX_A_GAIN). Capping
+ * at 23.8 dB keeps AE within pure analog gain without entering large digital
+ * gain amplification, improving low-light / 10 ms anti-blur brightness with
+ * acceptable noise (verified 12-24). The AE reads this through
+ * ISP_SensorInfoTypeDef.gain_max, and the web manual-gain range is generated
+ * from the same field, so this single line caps both. */
+#define OS04C10_GAIN_MAX           23800
+#define OS04C10_GAIN_DEFAULT       23800
 #define OS04C10_GAIN_UNIT_MDB      300
 #define OS04C10_EXPOSURE_MIN       0           /* in us */
 #define OS04C10_EXPOSURE_MAX       33266       /* in us, @30fps VTS=1575 (728 Mbps MIPI) */

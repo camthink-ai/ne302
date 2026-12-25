@@ -118,6 +118,11 @@ bool http_client_is_chunked(http_client_handle_t client);
 const char *http_client_get_location(http_client_handle_t client);
 
 /**
+ * @brief Get Retry-After header value in seconds (-1 if absent or non-numeric). Valid after perform().
+ */
+int http_client_get_retry_after(http_client_handle_t client);
+
+/**
  * @brief Read response body (after perform).
  * @param client Client handle
  * @param buffer Output buffer

@@ -85,7 +85,9 @@ typedef struct {
  * @brief MQTT service hot-apply advanced configuration
  */
 typedef struct {
-    aicam_bool_t remote_cmd_enable;      // Enable extended remote commands
+    aicam_bool_t remote_cmd_enable;      // LP wake downlink subscribe
+    aicam_bool_t remote_ota_enable;      // Allow MQTT remote OTA (global)
+    aicam_bool_t presence_enable;        // Active state/presence reporting (Birth/LWT/mode)
     uint32_t remote_cmd_listen_ms;       // Pre-sleep listen window (ms)
     aicam_bool_t chunk_enable;           // Enable chunked MQTT image upload
     uint32_t chunk_threshold;            // Image size threshold to trigger chunking (bytes)
@@ -652,7 +654,7 @@ typedef struct {
         } config_update;
         struct {
             char url[1024];             ///< Firmware download URL
-            char firmware_type[16];     ///< app|web|fsbl|wifi|ai_1|ai_2
+            char firmware_type[16];     ///< app|web|fsbl|wifi|ai
             char version[32];           ///< Optional expected firmware version
         } ota_update;
         struct {
@@ -683,6 +685,12 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd);
  * @brief Return true if the current MQTT session was initialized with a Last Will (LWT).
  */
 aicam_bool_t mqtt_service_is_lwt_armed(void);
+
+/**
+ * @brief True when active MQTT state/presence reporting (Birth, LWT,
+ *        sleep/power-mode transitions) is enabled (default OFF).
+ */
+aicam_bool_t mqtt_service_is_presence_enabled(void);
 
 /**
  * @brief Register MQTT CLI commands

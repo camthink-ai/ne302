@@ -37,10 +37,9 @@
 #define QS_AE_SEED_FIXED_E          30000U  /* us - the 307-era frozen value */
 #define QS_AE_SEED_FIXED_G          6185U   /* mdb */
 #define QS_AE_SEED_NIGHT_E          33000U  /* us - NIGHT converges with E at the ceiling */
-#define QS_AE_SEED_NIGHT_G          20000U  /* mdb - 20dB: the application gain cap
-                                               (OS04C10_GAIN_MAX); higher gains were
-                                               visibly noisy on the PIR board. Still a
-                                               learned-free fixed start. */
+#define QS_AE_SEED_NIGHT_G          23800U  /* mdb - 23.8dB: the application gain cap
+                                               (OS04C10_GAIN_MAX, pure analog ceiling ~15.5x).
+                                               Still a learned-free fixed start. */
 /* ---- adaptive verification budget ----
  * Downward AE convergence is slower than the base skip budget. Past the
  * base budget, keep waiting ONLY while |L-target| keeps shrinking (or while
@@ -302,10 +301,8 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
             double db = 10.0 * log10((double)QS_AE_SEED_NIGHT_E / (double)cap);
             uint32_t comp_mdb = (uint32_t)(db * 1000.0);
             seed_g = QS_AE_SEED_NIGHT_G + comp_mdb;
-            /* The exposure cut used to be paid back in gain; with the 20 dB
-             * application cap this compensation no longer buys anything, so
-             * the anti-blur scenes (10 ms cap) stay ~5 dB darker. Accepted. */
-            if (seed_g > 20000U) seed_g = 20000U;
+            /* Clamp compensated gain to the 23.8 dB application cap. */
+            if (seed_g > 23800U) seed_g = 23800U;
         }
         (void)camera_ae_set_last(seed_e, seed_g);
         QT_TRACE("[QS] ", "ae seed (night) e=%lu g=%lu",

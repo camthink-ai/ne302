@@ -13,6 +13,7 @@
  #include "version.h"              // Centralized version info
  #include "fsbl_app_common.h"
 #include "factory_test.h"
+#include "wake_scheduler.h"
 
  /* ==================== Internal Data Structures and Variables ==================== */
  
@@ -334,11 +335,29 @@
         .telemetry_batch_bytes = MQTT_TELEMETRY_BATCH_BYTES_DEFAULT,
 
         .remote_cmd_enable = MQTT_REMOTE_CMD_ENABLE_DEFAULT,
+        .remote_ota_enable = MQTT_REMOTE_OTA_ENABLE_DEFAULT,
+        .presence_enable = MQTT_PRESENCE_ENABLE_DEFAULT,
         .remote_cmd_listen_ms = MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT,
 
         .chunk_enable = MQTT_CHUNK_ENABLE_DEFAULT,
         .chunk_threshold = MQTT_CHUNK_THRESHOLD_DEFAULT,
         .chunk_size = MQTT_CHUNK_SIZE_DEFAULT,
+    },
+
+    .http_ota = {
+        .version = HTTP_OTA_CFG_VERSION,
+        .enable = AICAM_FALSE,
+        .url = "",
+        .auth_type = "none",
+        .secret = "",
+        .channel = "stable",
+        .time_node_count = 1,
+        .time_nodes = { HTTP_OTA_DEFAULT_TIME_NODE_SEC, 0, 0, 0 },
+        .weekdays = { 0, 0, 0, 0 },
+        .jitter_sec = HTTP_OTA_JITTER_DEFAULT_SEC,
+        .piggyback_window_sec = HTTP_OTA_PIGGYBACK_DEFAULT_SEC,
+        .min_battery_pct = HTTP_OTA_MIN_BATTERY_DEFAULT,
+        .power_only = AICAM_FALSE,
     }
  };
 
@@ -742,6 +761,11 @@
          if (fsbl_app_write_sys_clk_config(&sc) != 0) {
              LOG_CORE_WARN("Failed to clear persisted boot sys_clk profile during config reset to default");
          }
+         (void)json_config_delete_http_ota_ca_cert();
+         (void)storage_nvs_delete(NVS_USER, "hota/rpt");
+         (void)storage_nvs_delete(NVS_USER, "hota/last");
+         (void)storage_nvs_delete(NVS_USER, "hota/bl");
+         wake_scheduler_clear_ota_state();
      }
 
      return result;
@@ -2072,4 +2096,83 @@ void json_config_get_ai_pipe_size(uint32_t *width, uint32_t *height)
         u32 > 0 && u32 <= max_h) {
         if (height) *height = u32;
     }
+}
+
+/* ==================== HTTP/HTTPS OTA Configuration ==================== */
+
+void json_config_http_ota_defaults(http_ota_config_t *config)
+{
+    if (!config) return;
+    memset(config, 0, sizeof(*config));
+    config->version              = HTTP_OTA_CFG_VERSION;
+    config->enable               = AICAM_FALSE;
+    snprintf(config->auth_type, sizeof(config->auth_type), "none");
+    snprintf(config->channel, sizeof(config->channel), "stable");
+    config->time_node_count      = 1;
+    config->time_nodes[0]        = HTTP_OTA_DEFAULT_TIME_NODE_SEC;
+    config->weekdays[0]          = 0;
+    config->jitter_sec           = HTTP_OTA_JITTER_DEFAULT_SEC;
+    config->piggyback_window_sec = HTTP_OTA_PIGGYBACK_DEFAULT_SEC;
+    config->min_battery_pct      = HTTP_OTA_MIN_BATTERY_DEFAULT;
+    config->power_only           = AICAM_FALSE;
+}
+
+void json_config_http_ota_normalize(http_ota_config_t *norm)
+{
+    if (!norm) return;
+    if (norm->version == 0) norm->version = HTTP_OTA_CFG_VERSION;
+    norm->url[HTTP_OTA_URL_MAX_LEN - 1]         = '\0';
+    norm->auth_type[sizeof(norm->auth_type) - 1] = '\0';
+    norm->secret[HTTP_OTA_SECRET_MAX_LEN - 1]   = '\0';
+    norm->channel[HTTP_OTA_CHANNEL_MAX_LEN - 1] = '\0';
+
+    if (strcmp(norm->auth_type, "none") != 0 &&
+        strcmp(norm->auth_type, "bearer") != 0 &&
+        strcmp(norm->auth_type, "basic") != 0 &&
+        strcmp(norm->auth_type, "custom") != 0) {
+        snprintf(norm->auth_type, sizeof(norm->auth_type), "none");
+    }
+    if (norm->channel[0] == '\0') {
+        snprintf(norm->channel, sizeof(norm->channel), "stable");
+    }
+    if (norm->time_node_count > HTTP_OTA_MAX_TIME_NODES) {
+        norm->time_node_count = HTTP_OTA_MAX_TIME_NODES;
+    }
+    for (uint8_t i = 0; i < HTTP_OTA_MAX_TIME_NODES; i++) {
+        if (norm->time_nodes[i] >= 86400u) norm->time_nodes[i] %= 86400u;
+        if (norm->weekdays[i] > 7u) norm->weekdays[i] = 0;
+    }
+    if (norm->jitter_sec > HTTP_OTA_JITTER_MAX_SEC) {
+        norm->jitter_sec = HTTP_OTA_JITTER_MAX_SEC;
+    }
+    if (norm->piggyback_window_sec > HTTP_OTA_PIGGYBACK_MAX_SEC) {
+        norm->piggyback_window_sec = HTTP_OTA_PIGGYBACK_MAX_SEC;
+    }
+    if (norm->min_battery_pct > 100u) {
+        norm->min_battery_pct = 100u;
+    }
+}
+
+aicam_result_t json_config_get_http_ota_config(http_ota_config_t *config)
+{
+    if (!config) return AICAM_ERROR_INVALID_PARAM;
+    if (g_json_config_ctx.initialized) {
+        memcpy(config, &g_json_config_ctx.current_config.http_ota, sizeof(http_ota_config_t));
+        return AICAM_OK;
+    }
+    return json_config_load_http_ota_from_nvs(config);
+}
+
+aicam_result_t json_config_set_http_ota_config(const http_ota_config_t *config)
+{
+    if (!config) return AICAM_ERROR_INVALID_PARAM;
+
+    http_ota_config_t norm = *config;
+    json_config_http_ota_normalize(&norm);
+
+    aicam_result_t result = json_config_save_http_ota_to_nvs(&norm);
+    if (result == AICAM_OK) {
+        memcpy(&g_json_config_ctx.current_config.http_ota, &norm, sizeof(http_ota_config_t));
+    }
+    return result;
 }

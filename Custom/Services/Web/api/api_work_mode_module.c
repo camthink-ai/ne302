@@ -561,6 +561,7 @@ static aicam_result_t power_mode_config_set_handler(http_handler_context_t* ctx)
         cJSON_Delete(request);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to get current power mode configuration");
     }
+    power_mode_t prev_mode = config.current_mode;
     
     // Parse configuration from request
     cJSON* current_mode_item = cJSON_GetObjectItem(request, "current_mode");
@@ -589,6 +590,10 @@ static aicam_result_t power_mode_config_set_handler(http_handler_context_t* ctx)
     result = system_service_set_power_mode_config(&config);
     
     if (result == AICAM_OK) {
+        if (config.current_mode != prev_mode) {
+            remote_cmd_publish_presence_mode_change(
+                (config.current_mode == POWER_MODE_LOW_POWER) ? AICAM_TRUE : AICAM_FALSE);
+        }
         api_response_success(ctx, NULL, "Power mode configuration updated successfully");
     } else {
         api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to update power mode configuration");

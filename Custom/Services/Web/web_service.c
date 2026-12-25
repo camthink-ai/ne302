@@ -18,6 +18,7 @@
 #include "api_network_module.h"
 #include "api_device_module.h"
 #include "api_ota_module.h"
+#include "api_http_ota_module.h"
 #include "api_rtmp_module.h"
 #include "api_rtsp_module.h"
 #include "api_webhook_module.h"
@@ -88,6 +89,7 @@ aicam_result_t web_service_init(void *config)
     web_api_register_network_module();
     web_api_register_device_module();
     web_api_register_ota_module();
+    web_api_register_http_ota_module();
     web_api_register_rtmp_module();
     web_api_register_rtsp_module();
     web_api_register_webhook_module();

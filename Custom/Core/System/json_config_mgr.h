@@ -435,12 +435,18 @@ typedef struct {
     uint16_t telemetry_batch_ms;                 // Longest a beat waits in a batch (0 = off)
     uint16_t telemetry_batch_bytes;              // Batch payload cap in bytes
 
-    /* Remote command worker (config_report/update, ota_update). Default on with
-     * listen_ms=0 (zero-wait Retain path). Setting enable=0 rejects those jobs in
-     * any mode and keeps LP skip-subscribe (unless ota_rpt pending). listen_ms only
-     * applies when enable=1. */
-    aicam_bool_t remote_cmd_enable;              // Gate extended remote cmds + LP subscribe
-    uint32_t remote_cmd_listen_ms;               // Pre-sleep listen window (ms), enable only
+    /* Remote command & active presence settings:
+     * - Full-speed / config modes always subscribe & accept standard/extended
+     *   commands (capture, sleep, config_get/set, reboot, caps_report).
+     * - remote_cmd_enable gates ONLY low-power fast-wake downlink subscription
+     *   and pre-sleep listen window (remote_cmd_listen_ms).
+     * - remote_ota_enable globally gates MQTT ota_update (default OFF).
+     * - presence_enable gates active state-topic reporting (Birth, LWT,
+     *   sleep/power-mode transitions; default OFF for legacy compatibility). */
+    aicam_bool_t remote_cmd_enable;              // LP wake downlink subscribe
+    aicam_bool_t remote_ota_enable;              // Allow MQTT remote OTA (global)
+    aicam_bool_t presence_enable;                // Active state/presence reporting (Birth/LWT/mode)
+    uint32_t remote_cmd_listen_ms;               // Pre-sleep listen window (ms)
 
     /* Chunked MQTT image upload (splits JPEG >= chunk_threshold into chunk_size bytes). */
     aicam_bool_t chunk_enable;                   // Enable chunked image upload
@@ -448,8 +454,10 @@ typedef struct {
     uint32_t chunk_size;                         // Raw binary size per chunk (bytes)
 } mqtt_service_config_t;
 
-/* MQTT remote command defaults and bounds */
+/* MQTT remote command & presence defaults and bounds */
 #define MQTT_REMOTE_CMD_ENABLE_DEFAULT      AICAM_TRUE
+#define MQTT_REMOTE_OTA_ENABLE_DEFAULT      AICAM_FALSE
+#define MQTT_PRESENCE_ENABLE_DEFAULT        AICAM_FALSE
 #define MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT   0u
 #define MQTT_REMOTE_CMD_LISTEN_MS_MAX       15000u
 
@@ -919,6 +927,39 @@ typedef struct {
     uint8_t  gop_sec;         /* keyframe interval, seconds (1/2/4) */
 } video_stream_param_t;
 
+/* ==================== HTTP/HTTPS OTA Configuration (CT-OTA/1) ==================== */
+
+#define HTTP_OTA_CFG_VERSION            (1u)
+#define HTTP_OTA_URL_MAX_LEN            (256u)
+#define HTTP_OTA_SECRET_MAX_LEN         (128u)
+#define HTTP_OTA_CHANNEL_MAX_LEN        (32u)
+#define HTTP_OTA_MAX_TIME_NODES         (4u)
+
+#define HTTP_OTA_JITTER_DEFAULT_SEC     (900u)
+#define HTTP_OTA_JITTER_MAX_SEC         (86400u)
+#define HTTP_OTA_PIGGYBACK_DEFAULT_SEC  (600u)
+#define HTTP_OTA_PIGGYBACK_MAX_SEC      (86400u)
+#define HTTP_OTA_MIN_BATTERY_DEFAULT    (50u)
+#define HTTP_OTA_DEFAULT_TIME_NODE_SEC  (3u * 3600u) /* 03:00 local */
+
+typedef struct {
+    uint32_t     version;                            /* schema version */
+    aicam_bool_t enable;                             /* default FALSE */
+    char         url[HTTP_OTA_URL_MAX_LEN];          /* Check-In POST URL */
+    char         auth_type[16];                      /* "none" | "bearer" | "basic" | "custom" */
+    char         secret[HTTP_OTA_SECRET_MAX_LEN];    /* optional auth credential */
+    char         channel[HTTP_OTA_CHANNEL_MAX_LEN];  /* release channel, default "stable" */
+
+    uint8_t      time_node_count;                    /* 0..HTTP_OTA_MAX_TIME_NODES */
+    uint32_t     time_nodes[HTTP_OTA_MAX_TIME_NODES];/* 0..86399 sec since local midnight */
+    uint8_t      weekdays[HTTP_OTA_MAX_TIME_NODES];  /* 0=every day, 1=Mon..7=Sun */
+
+    uint32_t     jitter_sec;                         /* anti-thundering-herd jitter (0..86400) */
+    uint32_t     piggyback_window_sec;               /* opportunistic piggyback window (0..86400) */
+    uint8_t      min_battery_pct;                    /* 0..100, default 50 */
+    aicam_bool_t power_only;                         /* default FALSE */
+} http_ota_config_t;
+
 // RTMP config is now part of video_stream_mode_config_t
 // These macros are kept for compatibility
 #define RTMP_CONFIG_MAX_URL_LENGTH         256
@@ -944,6 +985,7 @@ typedef struct {
     webhook_config_t webhook_config;
     capture_upload_config_t capture_upload; /* Capture/upload mode, storage, retry, schedule */
     video_stream_param_t video_stream;      /* Live stream resolution/bitrate/gop */
+    http_ota_config_t http_ota;             /* HTTP/HTTPS scheduled OTA (CT-OTA/1) */
     // RTMP config is now in work_mode_config.video_stream_mode
  } aicam_global_config_t;
  
@@ -1540,6 +1582,38 @@ aicam_result_t json_config_set_webhook_ca_cert(const char *cert_data, size_t cer
  * @brief Delete webhook custom CA certificate (file + NVS path)
  */
 aicam_result_t json_config_delete_webhook_ca_cert(void);
+
+/**
+ * @brief Fill HTTP OTA configuration struct with safe defaults
+ */
+void json_config_http_ota_defaults(http_ota_config_t *config);
+
+/**
+ * @brief Get HTTP/HTTPS OTA configuration
+ */
+aicam_result_t json_config_get_http_ota_config(http_ota_config_t *config);
+
+/**
+ * @brief Set HTTP/HTTPS OTA configuration (normalized and persisted to NVS)
+ */
+aicam_result_t json_config_set_http_ota_config(const http_ota_config_t *config);
+
+/**
+ * @brief Get HTTP OTA custom CA certificate (from LittleFS file)
+ * @param cert_data Output buffer (caller must free with buffer_free). NULL if no cert.
+ * @param cert_len Output length (0 if no cert)
+ */
+aicam_result_t json_config_get_http_ota_ca_cert(char **cert_data, size_t *cert_len);
+
+/**
+ * @brief Save HTTP OTA custom CA certificate to LittleFS, store path in NVS
+ */
+aicam_result_t json_config_set_http_ota_ca_cert(const char *cert_data, size_t cert_len);
+
+/**
+ * @brief Delete HTTP OTA custom CA certificate (file + NVS path)
+ */
+aicam_result_t json_config_delete_http_ota_ca_cert(void);
 
  /* ==================== Convenient Access Macro Definitions ==================== */
  

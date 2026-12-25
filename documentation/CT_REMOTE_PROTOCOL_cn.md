@@ -5,9 +5,9 @@
 | 项目 | 内容 |
 |---|---|
 | **协议标识** | `CT-Remote/1` |
-| **文档版本** | `v1.0` |
+| **文档版本** | `v1.1` |
 | **发布状态** | 正式版（Release） |
-| **发布日期** | 2026-12-22 |
+| **发布日期** | 2026-12-25 |
 | **承载传输** | MQTT 3.1.1 / MQTT 5.0（UTF-8 JSON） |
 | **适用设备** | CamThink 系列视觉与物联网终端（常连保活设备、纯深睡唤醒设备、混合多模设备） |
 | **适用对象** | 设备端固件研发、云端管理平台研发、第三方系统集成方 |
@@ -49,7 +49,7 @@
 | 维度 | 可选实现 | 决策方 | 依赖关系 |
 |---|---|---|---|
 | **1. 指令下发方式** | `immediate` / `retain` / `after_uplink` / `queue+head_retain` | 接入方（可按单条指令切换） | 任选其一或混用 |
-| **2. 在线状态感知** | MQTT Birth + LWT（`state` 主题） / Broker 原生事件 / 被动 `last_seen` | 接入方 + 设备开关 | 可选扩展（深睡唤醒默认关闭） |
+| **2. 在线状态感知** | MQTT Birth + LWT（`state` 主题） / Broker 原生事件 / 被动 `last_seen` | 接入方 + 设备开关（`presence_enable`） | 可选扩展（默认关闭以兼容存量；深睡常规唤醒始终关闭） |
 | **3. 命令与 OTA 子集** | 按硬件实际能力实现（如仅 `ota_update` + `reboot`） | 设备端声明，不支持回 `501` | 仅信封必选 |
 | **4. 配置同步粒度** | 全量 JSON 整包 / 按 `sections` 分节读写 | 设备端声明，接入方按需调用 | 可选 |
 
@@ -182,8 +182,9 @@ OTA 升级指令 (ota_update):
 |---|---|---|
 | `200` | OK | 成功（含 `accepted` / `downloading` / `writing` / `rebooting` / `done` / `boot_confirmed`） |
 | `400` | Bad Request | 必填参数缺失或参数越界（如 OTA 缺少 `url`、非法的 `sys_clk_profile`） |
+| `403` | Forbidden | 设备策略明确禁止该操作（如 `remote_ota_enable` 关闭时拒绝 `ota_update` 指令） |
 | `410` | Expired | 指令到达设备时已超过 `expires_at`（或 `issued_at + ttl_s`） |
-| `412` | Precondition Failed | 前置条件不满足：电池电量不足拒绝 OTA（如 `< 30%`）、远程扩展指令开关关闭、常连模式收到 `sleep`、提交已因进入休眠/重启被锁止、深睡快启相机已关闭时收到 `capture` |
+| `412` | Precondition Failed | 前置条件不满足：电池电量不足拒绝 OTA（如 `< 30%`）、常连模式收到 `sleep`、提交已因进入休眠/重启被锁止、深睡快启相机已关闭时收到 `capture` |
 | `422` | Unprocessable Entity | 固件包校验失败：魔数/包头非法、CRC32/SHA256 校验失败、设备型号（`device_model`）或固件类型不匹配 |
 | `500` | Internal Error | 设备内部错误（内存分配失败、NVS/Flash 写入失败、网络下载中断、OTA 重启回滚等） |
 | `501` | Not Supported | 设备未实现该 `cmd` 或不支持指定的 `firmware_type` |
@@ -255,7 +256,7 @@ OTA 升级指令 (ota_update):
 
 适用于**常连保活设备**及混合多模设备的常连模式，兼容任意标准 MQTT Broker。
 
-- **开关门控**：受设备端扩展开关控制（如 NE302/NE301 绑定 `remote_cmd_enable`）；**纯深睡常规唤醒与开关关闭时必须省略 Birth 与 LWT（0 额外报文）**。
+- **模式与开关门控**：常连全速模式与低功耗配置模式下，常规扩展指令（`config_get`/`config_set`/`reboot`/`caps_report`）默认开启（与 `capture`/`sleep` 一致）。**主动在线状态上报**（Birth、LWT 及功耗模式切换/休眠宣告）由独立开关 `presence_enable` 控制（**默认 `false`**，与旧版本保持静默兼容）：关闭时 `CONNECT` 不注册默认 LWT，上线、掉线及切换模式均不向 `state_topic` 发送任何消息；开启后在常连全速模式下注册 LWT 并上报 Birth/模式切换，但**纯深睡常规唤醒时仍必须省略 Birth 与 LWT（0 额外报文）**。深睡唤醒期间是否订阅控制主题由「低功耗唤醒订阅」开关（`remote_cmd_enable`）独立控制；MQTT 远程升级 `ota_update` 由全局「允许远程 OTA」开关（`remote_ota_enable`，默认关闭）独立控制，关闭时返回 `403` 拒绝。
 - **1. `CONNECT` 注册 LWT**（`topic = <state_topic>`, `qos = 1`, `retain = true`，嵌入握手报文 0 额外包）：
   ```json
   { "ver": 1, "state": "offline", "reason": "lwt" }
@@ -275,9 +276,11 @@ OTA 升级指令 (ota_update):
       "fw": "4.3.2.14",
       "connectivity": "always_online",
       "commands": ["caps_report", "capture", "sleep", "task_completed", "config_get", "config_report", "config_set", "config_update", "ota_update", "reboot", "restart"],
-      "ota_types": ["app", "web", "fsbl", "wifi", "ai_1", "ai_2"],
+      "ota_types": ["app", "web", "fsbl", "wifi", "ai"],
+      "remote_ota_enabled": true,
+      "presence_enabled": true,
       "config_schema": "ne301-full-v1",
-      "config_sections": ["log_config", "ai_debug", "power_mode_config", "device_service", "work_mode_config", "mqtt_service", "network_service", "auth_mgr", "capture_upload_config", "webhook_config", "usb_config", "video_stream_config", "ble_prov_config", "sys_clk_profile"],
+      "config_sections": ["log_config", "ai_debug", "power_mode_config", "device_info", "device_service", "usb_config", "network_service", "mqtt_service", "work_mode_config", "webhook_config", "capture_upload_config", "video_stream_config", "http_ota_config", "auth_mgr", "sys_clk_profile"],
       "features": ["ttl", "section_config", "chunked_uplink", "presence"]
     }
   }
@@ -322,11 +325,13 @@ OTA 升级指令 (ota_update):
 | `fw` | string | 当前运行主固件版本 |
 | `hw` | string | 可选，硬件版本号 |
 | `connectivity` | string | 当前连接模型：`always_online` / `sleep_wakeup` |
-| `commands` | string[] | 支持的 `cmd` 名称列表（可包含别名） |
-| `ota_types` | string[] | 支持的 `firmware_type` 列表 |
+| `commands` | string[] | 支持的 `cmd` 名称列表（可包含别名；当 `remote_ota_enabled` 为 `false` 时不含 `ota_update`） |
+| `ota_types` | string[] | 支持的 `firmware_type` 列表（当 `remote_ota_enabled` 为 `false` 时为空数组 `[]`） |
+| `remote_ota_enabled` | bool | 可选，设备当前策略是否允许接收 MQTT 远程 `ota_update` 指令 |
+| `presence_enabled` | bool | 可选，设备当前是否启用了主动 `state` 主题 Birth/LWT 在线状态上报 |
 | `config_schema` | string | 配置结构标识（如 `"ne301-full-v1"`、`"ct-prov-v1"`） |
 | `config_sections` | string[] | 支持按节读写的分节名列表（命名遵循对应 `config_schema`） |
-| `features` | string[] | 扩展特性标签，如 `ttl`、`section_config`、`chunked_uplink`、`presence` |
+| `features` | string[] | 扩展特性标签，如 `ttl`、`section_config`、`chunked_uplink`、`presence`（仅当主动状态上报开启时包含 `presence`） |
 
 ---
 
@@ -349,7 +354,7 @@ OTA 升级指令 (ota_update):
   }
   ```
   `params` 字段均可选：`enable_ai`（bool，是否执行 AI 推理）、`store_to_sd`（bool，是否落盘）、`chunk_size`（uint，覆盖单包字节数，`0` 为使用设备默认配置）。
-- **响应**：`phase: "done"`（或 `failed`）；设备端**可以**省略 `accepted` 阶段直接回报终态，抓拍图片按设备既定图片上报格式（单包或分包）发布到 Report Topic。在相机硬件不可用状态（如低功耗快启已关闭相机）下，返回 `code: 412`。
+- **响应**：`phase: "done"`（或 `failed`）；设备端**可以**省略 `accepted` 阶段直接回报终态，抓拍图片按 **§8** 定义的标准单包或分包图片格式发布到 Report Topic。在相机硬件不可用状态（如低功耗快启已关闭相机）下，返回 `code: 412`。
 
 ### 7.3 `sleep` 与 `task_completed` — 休眠放行与任务结束
 
@@ -425,13 +430,143 @@ OTA 升级指令 (ota_update):
   3. **下载重试**：传输层瞬时故障可重试（如最多 3 次），HTTP 非 2xx（`502`）与校验/包头/型号错误（`422`）**必须**立即失败不重试；单槽分区（如 AI 模型）擦除前必须先卸载运行中模块，擦除后失败禁止重试或恢复加载旧分区；
   4. **进度上报**：`writing` 阶段在 `data` 中上报 `bytes`、`total`、`percent`（按百分比步进与最小时间间隔联合节流，如每 5%–10% 且间隔 ≥ 1 s）；
   5. **重启与闭环确认**：
-     - 写入并回读校验通过后，设备将待确认记录（`request_id`、`firmware_type`、`version`）持久化到 NVS；
+     - 写入并回读校验通过后，设备将待确认记录（`request_id`、`firmware_type`、`version`，在双槽位 A/B 平台上同时记录预期启动槽位 `expected_slot`）持久化到 NVS；
      - 常连/配置态先上报 `phase: "rebooting"`，待队列排空并按需清理 Retain（`RETAIN == 1` 或 `"retained": true`）后重启；深睡快启态可上报 `phase: "done"` 延后至下次唤醒生效；
-     - 下次启动连上 MQTT 后，设备核对实际运行版本与预期版本：一致则向默认 Report Topic 上报 `phase: "boot_confirmed", success: true, code: 200`（附 `running_version` / `data.version`），不一致（发生回滚）则上报 `phase: "failed", success: false, code: 500`，待 Outbox 排空后清除 NVS 标记。
+     - 下次启动连上 MQTT 后，设备同时核对实际启动槽位（若已记录 `expected_slot`，可可靠识别同版本号坏包的 A/B 自动回滚）与实际运行版本：均一致则向默认 Report Topic 上报 `phase: "boot_confirmed", success: true, code: 200`（附 `running_version` / `data.version`），不一致（发生回滚）则上报 `phase: "failed", success: false, code: 500`，待 Outbox 排空后清除 NVS 标记。
 
 ---
 
-## 8. 安全与可靠性建议
+## 8. 业务图片与 AI 结果上行格式（单包、分包与仅元数据）
+
+定时抓拍、PIR/IO 触发、Web 手动抓拍或远程 `capture` 指令产生的业务上报，均以 UTF-8 JSON 格式发布到 **Report Topic**（`data_report_topic`，QoS 取 `data_report_qos`，`retain=0`）。
+
+### 8.1 上报模式选择规则
+
+1. **仅元数据 + AI 模式（`report_content = 1`）**：仅上报 `metadata`、`device_info` 与 `ai_result`，不携带图像数据。
+2. **完整图片模式（`report_content = 0`，默认）**：
+   - **分包模式（Chunked）**：当 `chunk_enable == true` **且** 原始图片字节数 `image_size >= chunk_threshold` 时触发（NE302 默认：`chunk_enable = true`、`chunk_threshold = 1048576` 字节 [1 MB，范围 `1 KB–2 MB`]、`chunk_size = 102400` 字节 [100 KB 原始字节，Base64 编码前，范围 `1 KB–512 KB`]）。远程 `capture` 指令的 `params.chunk_size > 0` 在直发路径可覆盖单次分包大小；固件同时按 MQTT 发送缓冲 `tx_buf_size` 自动钳位上限 `((tx_buf_size - 2048) / 4) * 3`，防止 Base64 与 JSON 信封溢出。
+   - **单包模式（Single-Shot）**：当 `chunk_enable == false` 或 `image_size < chunk_threshold` 时，整张图片以单条 JSON 报文直接发送。
+
+### 8.2 单包图片上报格式（不分包）
+
+单条 JSON 报文同时携带元数据、设备快照、可选 AI 结果与带 Data-URL 前缀的 Base64 图像（以下示例已与 NE302 v4.3.3 实机抓包对齐）：
+
+```json
+{
+  "metadata": {
+    "image_id": "cam01_1798190698",
+    "timestamp": 1798190698,
+    "format": "jpeg",
+    "width": 1280,
+    "height": 720,
+    "size": 78236,
+    "quality": 60,
+    "trigger_type": "web"
+  },
+  "device_info": {
+    "device_name": "NE302-278C51",
+    "mac_address": "44:9f:da:27:8c:51",
+    "serial_number": "SN202500001",
+    "hardware_version": "V1.1",
+    "software_version": "4.3.3.6",
+    "power_supply_type": "full-power",
+    "battery_percent": 0,
+    "communication_type": "wifi"
+  },
+  "ai_result": {
+    "model_name": "YOLOv8 Nano Object Detection Model - COCO 80 Classes (Float32)",
+    "model_version": "1.0.0",
+    "inference_time_ms": 0,
+    "confidence_threshold": 0.4,
+    "nms_threshold": 0.5,
+    "ai_result": {
+      "type": 1,
+      "detections": [
+        { "index": 0, "class_name": "person", "confidence": 0.87, "x": 0.12, "y": 0.18, "width": 0.35, "height": 0.64 }
+      ],
+      "detection_count": 1,
+      "poses": [],
+      "pose_count": 0,
+      "type_name": "object_detection"
+    }
+  },
+  "image_data": "data:image/jpeg;base64,/9j/2wBDAA0JCgsKCA0LCgsOD...",
+  "encoding": "base64"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `metadata` | object | 图像元数据：`image_id`（如 `cam01_<ts>` 或 `cap_<ts>_<seq>`）、`timestamp`（Unix 秒）、`format`（`jpeg`/`png`/`bmp`/`raw`）、`width`、`height`、`size`（原始图像字节数）、`quality`、`trigger_type`（`rtc`/`pir`/`web`/`remote`/`gpio`/`button`/`schedule`/`unknown`） |
+| `device_info` | object | 可选，设备运行状态缓存快照（`device_name`、小写 `mac_address`、`serial_number`、`hardware_version`、`software_version`、`power_supply_type` 如 `full-power`/`low-power`、`battery_percent`、小写 `communication_type` 如 `wifi`/`halow`/`cellular`/`poe`） |
+| `ai_result` | object \| `null` | AI 模型信息与内层推理结果（`type` 枚举：`1`=目标检测 `object_detection`、`2`=多人姿态 `multi_pose_estimation`、`3`=分割 `segmentation`、`4`=分类 `classification`、`5`=人形检测 `person_detection`、`6`=单人姿态 `single_pose_estimation`、`7`=实例分割 `instance_segmentation`、`8`=语义分割 `semantic_segmentation`；含 `detections[]` / `poses[]` / `segments[]`）；关闭 AI 或无有效结果时为 `null`。检测框（`x`/`y`/`width`/`height`）与关键点（`x`/`y`）均采用相对图像的归一化 `[0.0, 1.0]` 左上角坐标 |
+| `image_data` | string | **带 RFC 2397 Data-URL 前缀**的 Base64 图像字符串（`data:image/jpeg;base64,...`）；云端解析器**应该**同时兼容带前缀与裸 Base64 |
+| `encoding` | string | 固定 `"base64"` |
+
+### 8.3 分包图片上报格式（`image_chunked_header` + `image_chunk`）
+
+大图在同一 Report Topic 上连续发送 `1 + total_chunks` 条报文，通过 `image_id` 关联重组：
+
+**1. 头包（`type = "image_chunked_header"`）**——首先发送，集中携带 `metadata`、`device_info` 与 `ai_result`：
+
+```json
+{
+  "type": "image_chunked_header",
+  "image_id": "cam01_1798190768",
+  "total_size": 73319,
+  "total_chunks": 3,
+  "chunk_size": 32768,
+  "metadata": { "...同 §8.2..." },
+  "device_info": { "...同 §8.2..." },
+  "ai_result": null
+}
+```
+
+**2. 数据分片包（`type = "image_chunk"`）**——按 `chunk_index = 0` 至 `total_chunks - 1` 顺序发送：
+
+```json
+{
+  "type": "image_chunk",
+  "image_id": "cam01_1798190768",
+  "chunk_index": 0,
+  "total_chunks": 3,
+  "chunk_size": 32768,
+  "data": "/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikx...",
+  "encoding": "base64"
+}
+```
+
+| 字段 | 所属报文 | 类型 | 说明 |
+|---|---|---|---|
+| `type` | 头包 / 分片包 | string | `"image_chunked_header"` 或 `"image_chunk"` |
+| `image_id` | 头包 / 分片包 | string | 关联同一张图片头包与所有分片的唯一标识 |
+| `total_size` | 头包 | uint32 | 完整原始图片的二进制字节数 |
+| `total_chunks` | 头包 / 分片包 | uint32 | 分片总数 `ceil(total_size / chunk_size)` |
+| `chunk_size` | 头包 / 分片包 | uint32 | 头包中为标称单片原始字节上限；分片包中为**本片实际原始字节数**（尾片通常更小） |
+| `chunk_index` | 分片包 | uint32 | 从 `0` 开始的分片序号（`0 .. total_chunks - 1`） |
+| `data` | 分片包 | string | **本片原始字节的纯 Base64 字符串（不含 `data:...;base64,` 前缀）** |
+| `encoding` | 分片包 | string | 固定 `"base64"` |
+
+> **云端重组要点**：
+> - **必须逐片独立做 Base64 解码**得到原始字节后再按 `chunk_index`（`0 .. total_chunks - 1`）拼接——**禁止**把各片 `data` 字符串直接拼接后再统一 Base64 解码（非 3 字节整数倍的分片末尾含 `=` 填充符会导致解码出错）。
+> - 建议兼容分片与头包轻微乱序到达，并对未收齐的 `image_id` 会话设置超时回收（如 60 s）防止内存泄漏。
+> - 收齐全部 `total_chunks` 后，核对拼接总长度等于 `total_size`，再结合头包中的 `metadata`、`device_info` 与 `ai_result` 完成入库。
+
+### 8.4 仅元数据 + AI 上报格式（`report_content = 1`）
+
+与 §8.2 结构一致，仅省略 `image_data` 与 `encoding` 字段：
+
+```json
+{
+  "metadata": { "...同 §8.2..." },
+  "device_info": { "...同 §8.2..." },
+  "ai_result": { "...或 null..." }
+}
+```
+
+---
+
+## 9. 安全与可靠性建议
 
 1. **链路加密**：公网部署**应该**启用 MQTTS（TLS 1.2+）与 HTTPS OTA 下载，并校验证书链；内网隔离环境可使用明文 MQTT / HTTP。
 2. **Broker ACL 最小权限**：每台设备凭证**应该**仅允许订阅自身 Control Topic、仅允许发布自身 Report Topic 与（可选）State Topic，并允许向自身 Control Topic 发布空字节 `retain=1` 以清理已消费的保留指令。
@@ -441,19 +576,19 @@ OTA 升级指令 (ota_update):
 
 ---
 
-## 9. 多机型能力画像与接入参考
+## 10. 多机型能力画像与接入参考
 
-### 9.1 典型设备画像
+### 10.1 典型设备画像
 
 | 维度 | 混合多模视觉终端（如 NE302 / NE301） | 纯深睡超低功耗终端（如 NE101） | 常连保活终端（4G/PoE/Wi-Fi） |
 |---|---|---|---|
 | `connectivity` | 全速态 `always_online`；低功耗态 `sleep_wakeup` | 固定 `sleep_wakeup` | 固定 `always_online` |
-| Presence（Birth/LWT） | 全速态开启（独立 `state` 主题）；低功耗唤醒关闭 | 关闭（0 额外状态包） | 推荐开启（建连 1 次 + LWT） |
-| `ota_types` | `["app","web","fsbl","wifi","ai_1","ai_2"]` | `["app"]` | 按硬件分区声明 |
+| Presence（Birth/LWT） | 全速态可选（`presence_enable` 控制，默认关闭；开启时用独立 `state` 主题）；低功耗唤醒始终关闭 | 关闭（0 额外状态包） | 推荐开启（建连 1 次 + LWT） |
+| `ota_types` | `["app","web","fsbl","wifi","ai"]` | `["app"]` | 按硬件分区声明 |
 | 配置同步 | 支持全量与按 `sections` 过滤（`ne301-full-v1`） | 推荐按 `sections` 分节同步 | 全量或分节 |
 | 供电门控 | 电池 `< 30%` 拒收 OTA；外接供电放行 | 电池低压拒收 OTA；外接供电放行 | 常电免门控；电池保活 `< 30%` 拒收 |
 
-### 9.2 典型接入方案
+### 10.2 典型接入方案
 
 | 接入方类型 | 推荐组合 | 接入成本 |
 |---|---|---|
@@ -463,8 +598,9 @@ OTA 升级指令 (ota_update):
 
 ---
 
-## 10. 版本记录
+## 11. 版本记录
 
 | 版本 | 日期 | 说明 |
 |---|---|---|
+| `v1.1` | 2026-12-25 | 新增 §8 业务图片与 AI 结果上行格式规范（单包、分包 `image_chunked_header` + `image_chunk`、仅元数据模式与重组规则）；完善 `presence_enable` 默认关闭语义、`caps` 权限布尔字段及双槽位 `expected_slot` 回滚检测说明。 |
 | `v1.0` | 2026-12-22 | `CT-Remote/1` 协议正式版发布：统一消息信封、错误码、四种下发策略、深睡零等待 Retain 机制、可选 Birth/LWT 在线感知、能力发现与七组标准运维命令规范。 |

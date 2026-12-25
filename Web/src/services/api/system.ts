@@ -81,6 +81,51 @@ export interface BundlePreCheckRes {
   entries: BundlePlanEntry[];
 }
 
+export type HttpOtaAuthType = 'none' | 'bearer' | 'basic' | 'custom';
+
+export interface HttpOtaConfig {
+  enable: boolean;
+  url: string;
+  auth_type: HttpOtaAuthType;
+  secret: string;
+  channel: string;
+  time_node_count: number;
+  time_nodes: number[];
+  weekdays: number[];
+  jitter_sec: number;
+  piggyback_window_sec: number;
+  min_battery_pct: number;
+  power_only: boolean;
+  has_custom_ca?: boolean;
+}
+
+export interface HttpOtaLastOta {
+  release_id: string;
+  type: string;
+  from_version: string;
+  to_version: string;
+  phase: string;
+  code: number;
+  ts: number;
+}
+
+export interface HttpOtaStatus {
+  state: 'idle' | 'checking' | 'downloading' | 'verifying' | 'rebooting';
+  percent: number;
+  active_type: string;
+  active_version: string;
+  active_release_id: string;
+  last_check_at: number;
+  last_action: string;
+  last_http_status: number;
+  last_message: string;
+  next_check_at: number;
+  defer_due_at: number;
+  boot_report_pending: boolean;
+  has_custom_ca: boolean;
+  last_ota: HttpOtaLastOta | null;
+}
+
 const systemApis = {
   getDeviceInfoReq: (config?: { skipErrorToast?: boolean; signal?: AbortSignal }) => request.get('/api/v1/device/info', config),
   setSystemTimeReq: (data: SetSystemTimeReq) => request.post('/api/v1/system/time', data),
@@ -142,6 +187,20 @@ const systemApis = {
   exportLogsReq: () => request.get('/api/v1/system/logs/export'),
   getVersionsReq: () => request.get('/api/v1/device/firmware-versions'),
   versionCheckReq: () => request.get('/api/v1/device/version-check'),
+  getHttpOtaConfigReq: () => request.get('/api/v1/system/http-ota/config'),
+  setHttpOtaConfigReq: (
+    data: Partial<HttpOtaConfig>,
+    config?: { skipErrorToast?: boolean },
+  ) => request.post('/api/v1/system/http-ota/config', data, config),
+  getHttpOtaStatusReq: (config?: { skipErrorToast?: boolean }) => request.get('/api/v1/system/http-ota/status', config),
+  triggerHttpOtaCheckReq: (config?: { skipErrorToast?: boolean }) => request.post('/api/v1/system/http-ota/check', undefined, config),
+  getHttpOtaCaCertReq: (config?: { skipErrorToast?: boolean }) => request.get('/api/v1/system/http-ota/ca-cert', config),
+  setHttpOtaCaCertReq: (
+    data: { ca_cert_data: string },
+    config?: { skipErrorToast?: boolean },
+  ) => request.post('/api/v1/system/http-ota/ca-cert', data, config),
+  deleteHttpOtaCaCertReq: (config?: { skipErrorToast?: boolean }) => request.delete('/api/v1/system/http-ota/ca-cert', config),
+  clearHttpOtaBlacklistReq: (config?: { skipErrorToast?: boolean }) => request.post('/api/v1/system/http-ota/clear-blacklist', undefined, config),
 };
 
 export default systemApis;

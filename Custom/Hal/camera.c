@@ -37,7 +37,7 @@ int camera_ae_set_last(uint32_t exposure_us, uint32_t gain_mdb)
     if (exposure_us < 100U) exposure_us = 100U;               /* garbage guard */
     if (exposure_us > cap_us) exposure_us = cap_us;
     if (gain_mdb < GAIN_MIN) gain_mdb = GAIN_MIN;
-    if (gain_mdb > 20000U) gain_mdb = 20000U;                 /* application cap */
+    if (gain_mdb > 23800U) gain_mdb = 23800U;                 /* application cap (23.8 dB) */
     s_ae_restart_state.sensorExposure = exposure_us;
     s_ae_restart_state.sensorGain = gain_mdb;
     s_ae_restart_state.sensorConfigured = 1;

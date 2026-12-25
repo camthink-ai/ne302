@@ -34,6 +34,7 @@
 #include "netif_manager.h"
 #include "usb_cherry.h"
 #include "system_service.h"
+#include "http_ota_service.h"
 /* ==================== Helper Functions ==================== */
 
 static uint32_t restart_delay_seconds = 3;
@@ -2421,6 +2422,7 @@ aicam_result_t device_config_import_handler(http_handler_context_t *ctx) {
     if (result != AICAM_OK) {
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to apply configuration");
     }
+    http_ota_service_on_config_changed();
 
     /* Day/night lives in NVS via set_config, but runtime state is in
      * device_service. Push it now so GET /day-night matches export without

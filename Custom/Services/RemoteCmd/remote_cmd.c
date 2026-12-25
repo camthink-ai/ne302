@@ -7,9 +7,8 @@
 #include "json_config_mgr.h"
 #include "mqtt_service.h"
 #include "ota_service.h"
-#include "ota_header.h"
+#include "ota_http_fetch.h"
 #include "api_ota_module.h"
-#include "http_client.h"
 #include "buffer_mgr.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -24,9 +23,7 @@
 #include "device_service.h"
 #include "ai_service.h"
 #include "Services/Video/video_stream_hub.h"
-#include "wifi.h"
-#include "web_recovery.h"
-#include "mem_map.h"
+#include "http_ota_service.h"
 #include "fsbl_app_common.h"
 #include "board_hw.h"
 #include "camera.h"
@@ -58,9 +55,6 @@
 #define REMOTE_CMD_CAP_WAIT_MS   90000u
 #define REMOTE_CMD_OTA_WAIT_MS   (5u * 60u * 1000u)
 #define REMOTE_CMD_OTA_URL_MAX   1024
-#define REMOTE_CMD_OTA_REDIRECT_URL_MAX 2048u
-#define REMOTE_CMD_OTA_MAX_REDIRECTS 5u
-#define REMOTE_CMD_READ_CHUNK    4096
 #define REMOTE_CMD_OTA_HTTP_TRIES 3u
 #define REMOTE_CMD_OTA_RETRY_DELAY_MS 2000u
 #define REMOTE_CMD_OTA_PROGRESS_STEP 5u  /* publish at least every N percent */
@@ -73,13 +67,6 @@
 #define REMOTE_CMD_SUBACK_GRACE_MS 200u
 #define REMOTE_CMD_SUBACK_WAIT_MAX_MS 1000u
 #define NVS_KEY_OTA_RPT          "ota_rpt"
-
-/* Fixed-size 4K buffered writes (match Web / NOR erase sector). Raw TCP-sized
- * write_chunk after erase-before-stream caused IWDG / A/B rollback. */
-#define REMOTE_OTA_WRITE_BUF_SIZE         4096
-
-/* Single OTA worker — keep 4K write page off the task stack. */
-static uint8_t s_remote_ota_page_buf[REMOTE_OTA_WRITE_BUF_SIZE] ALIGN_32 IN_PSRAM;
 
 static uint8_t remote_cmd_task_stack[REMOTE_CMD_TASK_STACK] ALIGN_32 IN_PSRAM;
 static TX_QUEUE remote_cmd_queue_cb __attribute__((aligned(8)));
@@ -129,11 +116,13 @@ typedef struct {
     uint8_t wake_tries;           /* LP wakes that forced network for pending */
     char version[32];
     char request_id[64];
+    uint8_t expected_slot;        /* FIRMWARE_APP target slot (0/1), or 0xFF = N/A (appended for NVS compat) */
 } ota_report_nvs_t;
 
 static struct {
     service_state_t state;
-    aicam_bool_t enable;
+    aicam_bool_t enable;           /* LP fast-wake downlink subscribe (full-speed always on) */
+    aicam_bool_t ota_enable;       /* Global MQTT remote OTA allow flag */
     uint32_t listen_ms;
     volatile int32_t pending_jobs; /* queued + running; sleep waits on this */
     volatile aicam_bool_t submit_blocked; /* set by before_sleep; cleared on wake */
@@ -148,9 +137,6 @@ static struct {
     osThreadId_t task;
     ota_report_nvs_t ota_rpt;
     aicam_bool_t ota_rpt_loaded;
-    aicam_bool_t ota_stopped_ai;
-    aicam_bool_t ota_stopped_camera;
-    aicam_bool_t ota_ai_flash_touched; /* single-slot AI flash erased; never restart AI on old weights */
     aicam_bool_t reboot_pending; /* set by OTA/reboot; reset after queue drains */
     uint32_t reboot_delay_ms;
     char recent_rids[REMOTE_CMD_RECENT_RID_CAP][64];
@@ -164,12 +150,14 @@ static void remote_cmd_load_cfg(void)
     mqtt_service_config_t cfg;
     if (json_config_get_mqtt_service_config(&cfg) == AICAM_OK) {
         g_rc.enable = cfg.remote_cmd_enable ? AICAM_TRUE : AICAM_FALSE;
+        g_rc.ota_enable = cfg.remote_ota_enable ? AICAM_TRUE : AICAM_FALSE;
         g_rc.listen_ms = cfg.remote_cmd_listen_ms;
         if (g_rc.listen_ms > REMOTE_CMD_LISTEN_MAX_MS) {
             g_rc.listen_ms = REMOTE_CMD_LISTEN_MAX_MS;
         }
     } else {
         g_rc.enable = MQTT_REMOTE_CMD_ENABLE_DEFAULT;
+        g_rc.ota_enable = MQTT_REMOTE_OTA_ENABLE_DEFAULT;
         g_rc.listen_ms = MQTT_REMOTE_CMD_LISTEN_MS_DEFAULT;
     }
 }
@@ -178,11 +166,17 @@ static void remote_cmd_load_ota_nvs(void)
 {
     ota_report_nvs_t tmp;
     memset(&tmp, 0, sizeof(tmp));
+    tmp.expected_slot = 0xFFu;
     int n = storage_nvs_read(NVS_USER, NVS_KEY_OTA_RPT, &tmp, sizeof(tmp));
-    if (n == (int)sizeof(tmp) && tmp.pending) {
+    const int legacy_sz = (int)offsetof(ota_report_nvs_t, expected_slot);
+    if ((n == (int)sizeof(tmp) || n == legacy_sz) && tmp.pending) {
+        if (n == legacy_sz) {
+            tmp.expected_slot = 0xFFu;
+        }
         g_rc.ota_rpt = tmp;
     } else {
         memset(&g_rc.ota_rpt, 0, sizeof(g_rc.ota_rpt));
+        g_rc.ota_rpt.expected_slot = 0xFFu;
     }
     g_rc.ota_rpt_loaded = AICAM_TRUE;
 }
@@ -219,12 +213,8 @@ static aicam_bool_t remote_cmd_parse_fw_type(const char *s, FirmwareType *out)
     if (strcmp(s, "web") == 0) { *out = FIRMWARE_WEB; return AICAM_TRUE; }
     if (strcmp(s, "fsbl") == 0) { *out = FIRMWARE_FSBL; return AICAM_TRUE; }
     if (strcmp(s, "wifi") == 0) { *out = FIRMWARE_WIFI; return AICAM_TRUE; }
-    if (strcmp(s, "ai") == 0 || strcmp(s, "ai_2") == 0) {
+    if (strcmp(s, "ai") == 0) {
         *out = FIRMWARE_AI_2;
-        return AICAM_TRUE;
-    }
-    if (strcmp(s, "ai_1") == 0 || strcmp(s, "ai_default") == 0) {
-        *out = FIRMWARE_AI_1;
         return AICAM_TRUE;
     }
     return AICAM_FALSE;
@@ -237,8 +227,8 @@ static const char *remote_cmd_fw_type_str(FirmwareType t)
         case FIRMWARE_APP:  return "app";
         case FIRMWARE_WEB:  return "web";
         case FIRMWARE_WIFI: return "wifi";
-        case FIRMWARE_AI_1: return "ai_1";
-        case FIRMWARE_AI_2: return "ai_2";
+        case FIRMWARE_AI_1:
+        case FIRMWARE_AI_2: return "ai";
         default:            return "app";
     }
 }
@@ -390,22 +380,6 @@ static void remote_cmd_publish_ota_progress(const remote_job_t *job,
     cJSON_Delete(extra);
 }
 
-/* Same bit-reflected poly as web stream OTA (api_ota_module.c). */
-static uint32_t remote_cmd_crc32_update(uint32_t crc, const uint8_t *data, size_t len)
-{
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; j++) {
-            if (crc & 1u) {
-                crc = (crc >> 1) ^ 0xEDB88320u;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    return crc;
-}
-
 static aicam_bool_t remote_cmd_clear_control_retain(void);
 static void remote_cmd_drain_mqtt_outbox(uint32_t timeout_ms);
 
@@ -426,65 +400,6 @@ static aicam_bool_t remote_cmd_is_lp_fast_wake(void)
     return ((power == POWER_MODE_LOW_POWER) &&
             system_service_requires_time_optimized_mode(wake))
                ? AICAM_TRUE : AICAM_FALSE;
-}
-
-/** Stop AI then camera before flash erase/program (reduce concurrent NOR
- * traffic while writing). Keep MQTT up so cloud can receive writing progress —
- * unlike web OTA which stops MQTT. */
-static void remote_cmd_ota_quiesce_for_flash(void)
-{
-    g_rc.ota_stopped_ai = AICAM_FALSE;
-    g_rc.ota_stopped_camera = AICAM_FALSE;
-
-    if (ai_pipeline_is_running()) {
-        (void)ai_pipeline_stop();
-        g_rc.ota_stopped_ai = AICAM_TRUE;
-        LOG_SVC_INFO("remote_cmd OTA: AI pipeline stopped");
-    }
-    if (system_service_capture_in_progress()) {
-        uint32_t wait_start = osKernelGetTickCount();
-        while (system_service_capture_in_progress() &&
-               (osKernelGetTickCount() - wait_start) < 30000u) {
-            osDelay(500);
-        }
-    }
-    /* Match Web OTA: only stop & mark restore-needed if camera was enabled. */
-    {
-        camera_config_t cam_cfg;
-        aicam_bool_t cam_was_enabled =
-            (device_service_camera_get_config(&cam_cfg) == AICAM_OK && cam_cfg.enabled);
-        if (cam_was_enabled && device_service_camera_stop() == AICAM_OK) {
-            g_rc.ota_stopped_camera = AICAM_TRUE;
-            LOG_SVC_INFO("remote_cmd OTA: camera stopped");
-        }
-    }
-}
-
-static void remote_cmd_ota_restore_after_flash(void)
-{
-    /* LP fast-wake (RTC/PIR/short-press): capture stack is not needed for the
-     * rest of this wake — do not bring camera/AI back just to tear them down
-     * again at sleep. Full-speed / LP config-mode restores what we stopped. */
-    if (remote_cmd_is_lp_fast_wake()) {
-        g_rc.ota_stopped_camera = AICAM_FALSE;
-        g_rc.ota_stopped_ai = AICAM_FALSE;
-        LOG_SVC_INFO("remote_cmd OTA: skip camera/AI restore on LP fast-wake");
-        return;
-    }
-    if (g_rc.ota_stopped_camera) {
-        (void)device_service_camera_start();
-        g_rc.ota_stopped_camera = AICAM_FALSE;
-        LOG_SVC_INFO("remote_cmd OTA: camera restored");
-    }
-    if (g_rc.ota_stopped_ai) {
-        if (g_rc.ota_ai_flash_touched) {
-            LOG_SVC_WARN("remote_cmd OTA: skip AI pipeline restart (AI flash was erased)");
-        } else {
-            (void)ai_pipeline_start();
-            LOG_SVC_INFO("remote_cmd OTA: AI pipeline restored");
-        }
-        g_rc.ota_stopped_ai = AICAM_FALSE;
-    }
 }
 
 /** Reboot only after the remote_cmd queue is empty so sibling jobs can finish
@@ -541,82 +456,6 @@ static void remote_cmd_maybe_reboot_after_drain(void)
     u0_module_reset_chip_n6();
 #endif
     HAL_NVIC_SystemReset();
-}
-
-/** Read back payload from NOR and verify CRC before switching boot slot.
- * Defense-in-depth after the fixed-size 4K write path; root cause of prior
- * IWDG/A/B rollback was non-fixed write sizes, not MQTT/XSPI page corruption. */
-static aicam_result_t remote_cmd_ota_verify_flash_crc(uint32_t base_offset,
-                                                      aicam_bool_t header_in_flash,
-                                                      uint32_t payload_size,
-                                                      uint32_t expect_crc)
-{
-    uint8_t *buf = (uint8_t *)buffer_calloc(1, 1024);
-    if (!buf) {
-        return AICAM_ERROR_NO_MEMORY;
-    }
-    uint32_t off = base_offset + (header_in_flash ? (uint32_t)sizeof(ota_header_t) : 0);
-    uint32_t remain = payload_size;
-    uint32_t crc = 0xFFFFFFFFu;
-    while (remain > 0) {
-        uint32_t n = (remain > 1024u) ? 1024u : remain;
-        if (storage_flash_read(off, buf, n) != 0) {
-            buffer_free(buf);
-            LOG_SVC_ERROR("remote_cmd OTA flash readback failed at off=0x%x", off);
-            return AICAM_ERROR;
-        }
-        crc = remote_cmd_crc32_update(crc, buf, n);
-        off += n;
-        remain -= n;
-    }
-    buffer_free(buf);
-    crc ^= 0xFFFFFFFFu;
-    if (crc != expect_crc) {
-        LOG_SVC_ERROR("remote_cmd OTA flash CRC mismatch: read=0x%08X expect=0x%08X",
-                      crc, expect_crc);
-        return AICAM_ERROR_CHECKSUM;
-    }
-    LOG_SVC_INFO("remote_cmd OTA flash readback CRC OK: 0x%08X (%u bytes)",
-                 crc, payload_size);
-    return AICAM_OK;
-}
-
-/** Flush write helper: same 4KB buffered writes as web stream OTA. */
-static int remote_cmd_ota_flash_write(upgrade_handle_t *handle,
-                                      const uint8_t *data, size_t len,
-                                      uint8_t *page_buf, size_t *page_pos)
-{
-    size_t remaining = len;
-    const uint8_t *p = data;
-    while (remaining > 0) {
-        size_t space = REMOTE_OTA_WRITE_BUF_SIZE - *page_pos;
-        size_t chunk = (remaining < space) ? remaining : space;
-        memcpy(page_buf + *page_pos, p, chunk);
-        *page_pos += chunk;
-        p += chunk;
-        remaining -= chunk;
-        if (*page_pos == REMOTE_OTA_WRITE_BUF_SIZE) {
-            if (ota_upgrade_write_chunk(handle, page_buf,
-                                        REMOTE_OTA_WRITE_BUF_SIZE) != 0) {
-                return -1;
-            }
-            *page_pos = 0;
-        }
-    }
-    return 0;
-}
-
-static int remote_cmd_ota_flash_flush(upgrade_handle_t *handle,
-                                      uint8_t *page_buf, size_t *page_pos)
-{
-    if (*page_pos == 0) {
-        return 0;
-    }
-    if (ota_upgrade_write_chunk(handle, page_buf, *page_pos) != 0) {
-        return -1;
-    }
-    *page_pos = 0;
-    return 0;
 }
 
 static aicam_bool_t remote_cmd_clear_control_retain(void)
@@ -745,16 +584,24 @@ static cJSON *remote_cmd_build_capabilities_json(void)
     };
     cJSON *cmds = cJSON_CreateArray();
     for (size_t i = 0; i < sizeof(k_cmds) / sizeof(k_cmds[0]); i++) {
+        if (!g_rc.ota_enable && strcmp(k_cmds[i], "ota_update") == 0) {
+            continue;
+        }
         cJSON_AddItemToArray(cmds, cJSON_CreateString(k_cmds[i]));
     }
     cJSON_AddItemToObject(caps, "commands", cmds);
 
-    static const char *const k_ota[] = {"app", "web", "fsbl", "wifi", "ai_1", "ai_2"};
+    static const char *const k_ota[] = {"app", "web", "fsbl", "wifi", "ai"};
     cJSON *ota = cJSON_CreateArray();
-    for (size_t i = 0; i < sizeof(k_ota) / sizeof(k_ota[0]); i++) {
-        cJSON_AddItemToArray(ota, cJSON_CreateString(k_ota[i]));
+    if (g_rc.ota_enable) {
+        for (size_t i = 0; i < sizeof(k_ota) / sizeof(k_ota[0]); i++) {
+            cJSON_AddItemToArray(ota, cJSON_CreateString(k_ota[i]));
+        }
     }
     cJSON_AddItemToObject(caps, "ota_types", ota);
+    cJSON_AddBoolToObject(caps, "remote_ota_enabled", g_rc.ota_enable ? 1 : 0);
+    aicam_bool_t pres_en = mqtt_service_is_presence_enabled();
+    cJSON_AddBoolToObject(caps, "presence_enabled", pres_en ? 1 : 0);
 
     cJSON_AddStringToObject(caps, "config_schema", "ne301-full-v1");
 
@@ -762,7 +609,7 @@ static cJSON *remote_cmd_build_capabilities_json(void)
         "log_config", "ai_debug", "power_mode_config", "device_info",
         "device_service", "usb_config", "network_service", "mqtt_service",
         "work_mode_config", "webhook_config", "capture_upload_config",
-        "video_stream_config", "auth_mgr", "sys_clk_profile"
+        "video_stream_config", "http_ota_config", "auth_mgr", "sys_clk_profile"
     };
     cJSON *secs = cJSON_CreateArray();
     for (size_t i = 0; i < sizeof(k_secs) / sizeof(k_secs[0]); i++) {
@@ -773,6 +620,9 @@ static cJSON *remote_cmd_build_capabilities_json(void)
     static const char *const k_feats[] = {"ttl", "section_config", "chunked_uplink", "presence"};
     cJSON *feats = cJSON_CreateArray();
     for (size_t i = 0; i < sizeof(k_feats) / sizeof(k_feats[0]); i++) {
+        if (!pres_en && strcmp(k_feats[i], "presence") == 0) {
+            continue;
+        }
         cJSON_AddItemToArray(feats, cJSON_CreateString(k_feats[i]));
     }
     cJSON_AddItemToObject(caps, "features", feats);
@@ -782,6 +632,9 @@ static cJSON *remote_cmd_build_capabilities_json(void)
 static aicam_result_t remote_cmd_publish_presence_state(const char *state, const char *connectivity,
                                                         aicam_bool_t include_caps)
 {
+    if (!mqtt_service_is_presence_enabled()) {
+        return AICAM_OK;
+    }
     if (!mqtt_service_is_connected()) {
         return AICAM_ERROR_INVALID_STATE;
     }
@@ -851,8 +704,9 @@ static aicam_result_t remote_cmd_do_caps_report(remote_job_t *job)
 static aicam_result_t remote_cmd_do_presence_birth(remote_job_t *job)
 {
     (void)job;
-    /* Only emit Birth when in always_online mode (never on LP deep-sleep wakes). */
-    if (!g_rc.enable || remote_cmd_is_lp_essential_wake() ||
+    /* Only emit Birth when active presence reporting is enabled AND in always_online mode. */
+    if (!mqtt_service_is_presence_enabled() ||
+        remote_cmd_is_lp_essential_wake() ||
         system_service_get_current_power_mode() == POWER_MODE_LOW_POWER) {
         return AICAM_OK;
     }
@@ -1605,7 +1459,13 @@ static void remote_cmd_apply_config_live(const aicam_global_config_t *old_cfg,
         }
     }
 
-    /* 11. MQTT service: hot-apply advanced & telemetry/report mode; mark
+    /* 11. HTTP/HTTPS scheduled OTA (CT-OTA/1): reset schedule markers on change */
+    if (memcmp(&old_cfg->http_ota, &new_cfg->http_ota, sizeof(http_ota_config_t)) != 0) {
+        http_ota_service_on_config_changed();
+        remote_cmd_add_unique_str(applied_live, "http_ota_config");
+    }
+
+    /* 12. MQTT service: hot-apply advanced & telemetry/report mode; mark
      *     connection/control-topic changes as reboot_required so we never tear
      *     down the active MQTT link before publishing this ACK. */
     {
@@ -1614,14 +1474,28 @@ static void remote_cmd_apply_config_live(const aicam_global_config_t *old_cfg,
 
         aicam_bool_t adv_changed =
             (om->remote_cmd_enable != nm->remote_cmd_enable) ||
+            (om->remote_ota_enable != nm->remote_ota_enable) ||
+            (om->presence_enable != nm->presence_enable) ||
             (om->remote_cmd_listen_ms != nm->remote_cmd_listen_ms) ||
             (om->chunk_enable != nm->chunk_enable) ||
             (om->chunk_threshold != nm->chunk_threshold) ||
             (om->chunk_size != nm->chunk_size);
         if (adv_changed) {
+            /* Turning active presence OFF: clear any stale retained Birth on broker. */
+            if (om->presence_enable && !nm->presence_enable && mqtt_service_is_connected()) {
+                char st_topic[MAX_TOPIC_LENGTH] = {0};
+                if (mqtt_service_get_state_topic(st_topic, sizeof(st_topic)) == AICAM_OK &&
+                    st_topic[0] != '\0') {
+                    (void)mqtt_service_publish(st_topic, (const uint8_t *)"", 0, 1, 1);
+                }
+            }
             mqtt_service_reload_advanced_config();
             remote_cmd_reload_config();
             remote_cmd_add_unique_str(applied_live, "mqtt_advanced");
+        }
+        if (om->presence_enable != nm->presence_enable) {
+            /* LWT registration / removal takes effect on next MQTT reconnect/reboot. */
+            remote_cmd_add_unique_str(reboot_reasons, "mqtt_presence");
         }
 
         aicam_bool_t telem_changed =
@@ -1933,6 +1807,9 @@ static aicam_result_t remote_cmd_do_config_update(remote_job_t *job)
                                               &new_cfg->capture_upload)) {
             (void)upload_coordinator_reload_config();
         }
+        if (memcmp(&old_cfg->http_ota, &new_cfg->http_ota, sizeof(http_ota_config_t)) != 0) {
+            http_ota_service_on_config_changed();
+        }
         if (old_cfg->power_mode_config.default_mode != new_cfg->power_mode_config.default_mode ||
             old_cfg->power_mode_config.low_power_timeout_ms !=
                 new_cfg->power_mode_config.low_power_timeout_ms) {
@@ -2034,234 +1911,47 @@ static aicam_result_t remote_cmd_do_reboot(remote_job_t *job)
     return AICAM_OK;
 }
 
-static aicam_bool_t remote_cmd_ota_resolve_redirect(const char *base_url,
-                                                    const char *location,
-                                                    char *out_url,
-                                                    size_t out_cap,
-                                                    const char **fail_msg)
+typedef struct {
+    const remote_job_t *job;
+    uint32_t            last_pct;
+    uint32_t            last_progress_ms;
+    ota_http_stage_t    last_stage;
+    aicam_bool_t        stage_started;
+} remote_ota_progress_ctx_t;
+
+static void remote_cmd_ota_progress_cb(ota_http_stage_t stage,
+                                       uint32_t done_bytes,
+                                       uint32_t total_bytes,
+                                       void *user_ctx)
 {
-    if (!base_url || !location || !location[0] || !out_url || out_cap < 16) {
-        if (fail_msg) *fail_msg = "redirect missing location";
-        return AICAM_FALSE;
+    remote_ota_progress_ctx_t *pc = (remote_ota_progress_ctx_t *)user_ctx;
+    if (!pc || !pc->job || total_bytes == 0) {
+        return;
     }
-
-    aicam_bool_t base_https = (strncmp(base_url, "https://", 8) == 0) ? AICAM_TRUE : AICAM_FALSE;
-
-    if (strncmp(location, "https://", 8) == 0 || strncmp(location, "http://", 7) == 0) {
-        if (base_https && strncmp(location, "http://", 7) == 0) {
-            if (fail_msg) *fail_msg = "refused https to http redirect";
-            return AICAM_FALSE;
-        }
-        size_t len = strlen(location);
-        if (len >= out_cap) {
-            if (fail_msg) *fail_msg = "redirect url too long";
-            return AICAM_FALSE;
-        }
-        memcpy(out_url, location, len + 1);
-        return AICAM_TRUE;
+    if (stage == OTA_HTTP_STAGE_VERIFYING) {
+        return;
     }
-
-    if (strncmp(location, "//", 2) == 0) {
-        const char *scheme = base_https ? "https:" : "http:";
-        int n = snprintf(out_url, out_cap, "%s%s", scheme, location);
-        if (n <= 0 || (size_t)n >= out_cap) {
-            if (fail_msg) *fail_msg = "redirect url too long";
-            return AICAM_FALSE;
-        }
-        return AICAM_TRUE;
-    }
-
-    if (location[0] == '/') {
-        const char *scheme_end = strstr(base_url, "://");
-        if (!scheme_end) {
-            if (fail_msg) *fail_msg = "invalid base url";
-            return AICAM_FALSE;
-        }
-        const char *authority_end = strchr(scheme_end + 3, '/');
-        size_t origin_len = authority_end ? (size_t)(authority_end - base_url) : strlen(base_url);
-        size_t loc_len = strlen(location);
-        if (origin_len + loc_len >= out_cap) {
-            if (fail_msg) *fail_msg = "redirect url too long";
-            return AICAM_FALSE;
-        }
-        memcpy(out_url, base_url, origin_len);
-        memcpy(out_url + origin_len, location, loc_len + 1);
-        return AICAM_TRUE;
-    }
-
-    if (fail_msg) *fail_msg = "unsupported redirect location";
-    return AICAM_FALSE;
-}
-
-static http_client_handle_t remote_cmd_ota_http_open(const char *url, const char **fail_msg,
-                                                    aicam_result_t *fail_code)
-{
-    static network_tls_config_t s_ota_tls_cfg;
-    if (fail_code) {
-        *fail_code = AICAM_ERROR_NETWORK;
-    }
-    if (!url || !url[0] || strlen(url) >= REMOTE_CMD_OTA_REDIRECT_URL_MAX) {
-        if (fail_msg) *fail_msg = "invalid ota url";
-        if (fail_code) *fail_code = AICAM_ERROR_INVALID_PARAM;
-        return NULL;
-    }
-
-    char *cur_url = (char *)buffer_calloc(1, REMOTE_CMD_OTA_REDIRECT_URL_MAX);
-    char *next_url = (char *)buffer_calloc(1, REMOTE_CMD_OTA_REDIRECT_URL_MAX);
-    if (!cur_url || !next_url) {
-        buffer_free(cur_url);
-        buffer_free(next_url);
-        if (fail_msg) *fail_msg = "oom for ota url";
-        if (fail_code) *fail_code = AICAM_ERROR_NO_MEMORY;
-        return NULL;
-    }
-    strncpy(cur_url, url, REMOTE_CMD_OTA_REDIRECT_URL_MAX - 1);
-
-    for (uint32_t hop = 0; hop <= REMOTE_CMD_OTA_MAX_REDIRECTS; hop++) {
-        const network_tls_config_t *tls_ptr = NULL;
-        if (strncmp(cur_url, "https://", 8) == 0) {
-            memset(&s_ota_tls_cfg, 0, sizeof(s_ota_tls_cfg));
-            s_ota_tls_cfg.ca_data = (char *)webhook_service_get_builtin_ca_bundle();
-            s_ota_tls_cfg.ca_len = 0;
-            s_ota_tls_cfg.is_verify_hostname = 0;
-            tls_ptr = &s_ota_tls_cfg;
-        }
-        http_client_config_t hc = {
-            .url = cur_url,
-            .method = HTTP_METHOD_GET,
-            .timeout_ms = REMOTE_CMD_OTA_HTTP_TIMEOUT_MS,
-            .buffer_size = REMOTE_CMD_READ_CHUNK,
-            .tls_config = tls_ptr
-        };
-        http_client_handle_t client = http_client_init(&hc);
-        if (!client) {
-            if (fail_msg) *fail_msg = "http client init failed";
-            buffer_free(cur_url);
-            buffer_free(next_url);
-            return NULL;
-        }
-        if (http_client_perform(client) != 0) {
-            http_client_cleanup(client);
-            if (fail_msg) *fail_msg = "http perform failed";
-            buffer_free(cur_url);
-            buffer_free(next_url);
-            return NULL;
-        }
-        int status = http_client_get_status_code(client);
-        if (status >= 200 && status < 300) {
-            buffer_free(cur_url);
-            buffer_free(next_url);
-            return client;
-        }
-        if (status == 301 || status == 302 || status == 303 ||
-            status == 307 || status == 308) {
-            const char *loc = http_client_get_location(client);
-            if (hop >= REMOTE_CMD_OTA_MAX_REDIRECTS) {
-                http_client_cleanup(client);
-                if (fail_msg) *fail_msg = "too many redirects";
-                if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
-                buffer_free(cur_url);
-                buffer_free(next_url);
-                return NULL;
+    const char *phase = (stage == OTA_HTTP_STAGE_DOWNLOADING) ? "downloading" : "writing";
+    if (!pc->stage_started || pc->last_stage != stage) {
+        pc->stage_started = AICAM_TRUE;
+        pc->last_stage = stage;
+        pc->last_pct = 0;
+        pc->last_progress_ms = (uint32_t)rtc_get_uptime_ms();
+        if (stage == OTA_HTTP_STAGE_WRITING && done_bytes == 0) {
+            cJSON *extra = cJSON_CreateObject();
+            if (extra) {
+                cJSON_AddNumberToObject(extra, "percent", 0);
+                cJSON_AddNumberToObject(extra, "total", total_bytes);
             }
-            if (!remote_cmd_ota_resolve_redirect(cur_url, loc, next_url,
-                                                 REMOTE_CMD_OTA_REDIRECT_URL_MAX, fail_msg)) {
-                http_client_cleanup(client);
-                if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
-                buffer_free(cur_url);
-                buffer_free(next_url);
-                return NULL;
+            remote_cmd_publish_status(pc->job, "writing", AICAM_TRUE, "flashing", extra);
+            if (extra) {
+                cJSON_Delete(extra);
             }
-            LOG_SVC_INFO("remote_cmd OTA redirect %d (hop %u/%u, loc_len=%u)",
-                         status, (unsigned)(hop + 1u), (unsigned)REMOTE_CMD_OTA_MAX_REDIRECTS,
-                         (unsigned)strlen(next_url));
-            http_client_cleanup(client);
-            memcpy(cur_url, next_url, REMOTE_CMD_OTA_REDIRECT_URL_MAX);
-            continue;
+            return;
         }
-
-        http_client_cleanup(client);
-        if (fail_msg) *fail_msg = "http status not 2xx";
-        /* Deterministic HTTP errors (404/403/…) — do not retry. */
-        if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
-        buffer_free(cur_url);
-        buffer_free(next_url);
-        return NULL;
     }
-
-    buffer_free(cur_url);
-    buffer_free(next_url);
-    if (fail_msg) *fail_msg = "too many redirects";
-    if (fail_code) *fail_code = AICAM_ERROR_NOT_FOUND;
-    return NULL;
-}
-
-static aicam_result_t remote_cmd_ota_read_header(http_client_handle_t client,
-                                                 uint8_t *hdr_raw,
-                                                 const char **fail_msg)
-{
-    size_t hdr_got = 0;
-    while (hdr_got < sizeof(ota_header_t)) {
-        int n = http_client_read(client, (char *)hdr_raw + hdr_got,
-                                 (int)(sizeof(ota_header_t) - hdr_got));
-        if (n <= 0) {
-            if (fail_msg) {
-                *fail_msg = "header read failed";
-            }
-            return AICAM_ERROR_NETWORK;
-        }
-        hdr_got += (size_t)n;
-    }
-    return AICAM_OK;
-}
-
-static aicam_result_t remote_ota_fail(remote_job_t *job,
-                                      http_client_handle_t *client,
-                                      char **chunk,
-                                      uint8_t **fsbl_stage,
-                                      aicam_bool_t *flash_quiesced,
-                                      aicam_bool_t *external_busy,
-                                      const char *msg,
-                                      aicam_result_t code,
-                                      aicam_bool_t is_last_try)
-{
-    if (client && *client) {
-        http_client_cleanup(*client);
-        *client = NULL;
-    }
-    if (chunk && *chunk) {
-        buffer_free(*chunk);
-        *chunk = NULL;
-    }
-    if (fsbl_stage && *fsbl_stage) {
-        buffer_free(*fsbl_stage);
-        *fsbl_stage = NULL;
-    }
-    if (flash_quiesced && *flash_quiesced) {
-        remote_cmd_ota_restore_after_flash();
-        *flash_quiesced = AICAM_FALSE;
-    }
-    if (external_busy && *external_busy) {
-        ota_set_external_busy(AICAM_FALSE);
-        *external_busy = AICAM_FALSE;
-    }
-    if (!is_last_try && remote_cmd_ota_is_retryable(code)) {
-        remote_cmd_publish_status_code(job, "downloading", AICAM_TRUE, 200,
-                                       msg ? msg : "HTTP transient error; retrying", NULL);
-    } else {
-        int http_code = 500;
-        if (code == AICAM_ERROR_INVALID_PARAM) http_code = 400;
-        else if (code == AICAM_ERROR_TIMEOUT) http_code = 408;
-        else if (code == AICAM_ERROR_INVALID_STATE) http_code = 412;
-        else if (code == AICAM_ERROR_INVALID_DATA || code == AICAM_ERROR_CHECKSUM) http_code = 422;
-        else if (code == AICAM_ERROR_NOT_FOUND) http_code = 502;
-        else if (code == AICAM_ERROR_BUSY) http_code = 503;
-        else if (code == AICAM_ERROR_NOT_SUPPORTED) http_code = 501;
-        remote_cmd_clear_control_retain_if_idle();
-        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE, http_code,
-                                       msg ? msg : "OTA failed", NULL);
-    }
-    return code;
+    remote_cmd_publish_ota_progress(pc->job, phase, done_bytes, total_bytes,
+                                    &pc->last_pct, &pc->last_progress_ms);
 }
 
 static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t is_last_try)
@@ -2286,8 +1976,6 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
                                        "OTA already in progress", NULL);
         return AICAM_ERROR_BUSY;
     }
-    aicam_bool_t external_busy = AICAM_TRUE;
-    aicam_bool_t flash_quiesced = AICAM_FALSE;
 
     {
         cJSON *extra = cJSON_CreateObject();
@@ -2300,380 +1988,51 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
         }
     }
 
-    const char *fail_msg = NULL;
-    aicam_result_t http_fail = AICAM_ERROR_NETWORK;
-    http_client_handle_t client = remote_cmd_ota_http_open(job->ota_url, &fail_msg, &http_fail);
-    if (!client) {
-        return remote_ota_fail(job, NULL, NULL, NULL, &flash_quiesced, &external_busy,
-                               fail_msg, http_fail, is_last_try);
-    }
-
-    ota_header_t hdr_aligned;
-    uint8_t *hdr_raw = (uint8_t *)&hdr_aligned;
-    if (remote_cmd_ota_read_header(client, hdr_raw, &fail_msg) != AICAM_OK) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               fail_msg, AICAM_ERROR_NETWORK, is_last_try);
-    }
-
-    ota_header_t *header = &hdr_aligned;
-    if (ota_header_verify(header) != 0) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "invalid ota header", AICAM_ERROR_INVALID_DATA, is_last_try);
-    }
-
-    /* Align with Web: reject cross-model firmware packages (0 = legacy OK).
-     * AI model packages are cross-model compatible within the N6 family. */
-    if (header->fw_type != OTA_FW_TYPE_AI_MODEL &&
-        header->device_model != 0 &&
-        header->device_model != OTA_DEVICE_MODEL) {
-        LOG_SVC_ERROR("remote_cmd OTA model mismatch: package 0x%04X, device 0x%04X",
-                      (unsigned)header->device_model, (unsigned)OTA_DEVICE_MODEL);
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "firmware model mismatch", AICAM_ERROR_INVALID_DATA, is_last_try);
-    }
-
-    aicam_bool_t type_ok = AICAM_FALSE;
-    if (header->fw_type == OTA_FW_TYPE_AI_MODEL || header->fw_type == OTA_FW_TYPE_CONFIG) {
-        type_ok = (fw_type == FIRMWARE_AI_1 || fw_type == FIRMWARE_AI_2)
-                      ? AICAM_TRUE : AICAM_FALSE;
-    } else {
-        FirmwareType hdr_type = FIRMWARE_TYPE_COUNT;
-        switch (header->fw_type) {
-            case OTA_FW_TYPE_FSBL: hdr_type = FIRMWARE_FSBL; break;
-            case OTA_FW_TYPE_APP:  hdr_type = FIRMWARE_APP;  break;
-            case OTA_FW_TYPE_WEB:  hdr_type = FIRMWARE_WEB;  break;
-            case OTA_FW_TYPE_WIFI: hdr_type = FIRMWARE_WIFI; break;
-            default:               hdr_type = FIRMWARE_TYPE_COUNT; break;
-        }
-        type_ok = (hdr_type == fw_type) ? AICAM_TRUE : AICAM_FALSE;
-    }
-    if (!type_ok) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "firmware type mismatch", AICAM_ERROR_INVALID_DATA, is_last_try);
-    }
-
-    int64_t content_len = http_client_get_content_length(client);
-    if (content_len > 0 &&
-        (uint32_t)content_len != header->total_package_size) {
-        LOG_SVC_ERROR("remote_cmd OTA size mismatch: header=%u http=%ld",
-                      header->total_package_size, (long)content_len);
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "package size mismatch vs Content-Length",
-                               AICAM_ERROR_INVALID_DATA, is_last_try);
-    }
-    if (header->total_package_size < sizeof(ota_header_t)) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "invalid total_package_size", AICAM_ERROR_INVALID_DATA, is_last_try);
-    }
-
-    firmware_header_t fw_header = {0};
-    fw_header.file_size = header->total_package_size;
-    memcpy(fw_header.version, header->fw_ver, sizeof(fw_header.version));
-    fw_header.crc32 = header->fw_crc32;
-
-    ota_validation_options_t options = {
-        .validate_crc32 = AICAM_FALSE,
-        .validate_signature = AICAM_FALSE,
-        .validate_version = AICAM_FALSE,
-        .validate_hardware = AICAM_TRUE,
-        .validate_partition_size = AICAM_TRUE,
-        .allow_downgrade = AICAM_FALSE,
-        .min_version = 1,
-        .max_version = 0,
+    remote_ota_progress_ctx_t pctx = {
+        .job              = job,
+        .last_pct         = 0,
+        .last_progress_ms = (uint32_t)rtc_get_uptime_ms(),
+        .last_stage       = OTA_HTTP_STAGE_DOWNLOADING,
+        .stage_started    = AICAM_FALSE,
     };
-    if (ota_validate_firmware_header(&fw_header, fw_type, &options) != OTA_VALIDATION_OK) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "ota validation failed", AICAM_ERROR_INVALID_DATA, is_last_try);
-    }
-    {
-        ota_validation_result_t sys_res = ota_validate_system_state(fw_type);
-        if (sys_res != OTA_VALIDATION_OK) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   (sys_res == OTA_VALIDATION_ERROR_INSUFFICIENT_POWER)
-                                       ? "insufficient battery for OTA"
-                                       : "ota validation failed",
-                                   AICAM_ERROR_INVALID_STATE, is_last_try);
-        }
-    }
 
-    uint32_t package_total = header->total_package_size;
-    uint32_t payload_size = package_total - (uint32_t)sizeof(ota_header_t);
-    aicam_bool_t write_ota_header =
-        (fw_type != FIRMWARE_FSBL && fw_type != FIRMWARE_WIFI);
-    uint32_t expected_written = write_ota_header ? package_total : payload_size;
-    uint32_t written = 0;
-    uint32_t last_pct = 0;
-    uint32_t last_progress_ms = (uint32_t)rtc_get_uptime_ms();
-    uint32_t running_crc = 0xFFFFFFFFu;
-    aicam_result_t result = AICAM_OK;
-    upgrade_handle_t handle = {0};
-    char *chunk = NULL;
-    uint8_t *fsbl_stage = NULL;
-    uint8_t *page_buf = s_remote_ota_page_buf;
-    size_t page_pos = 0;
+    ota_http_fetch_params_t fp = {
+        .url               = job->ota_url,
+        .fw_type           = fw_type,
+        .expected_sha256   = NULL,
+        .expected_size     = 0,
+        .max_package_bytes = 0,
+        .auth_header       = NULL,
+        .auth_same_origin  = AICAM_TRUE,
+        .custom_ca_data    = NULL,
+        .custom_ca_len     = 0,
+        .user_agent        = NULL,
+        .timeout_ms        = REMOTE_CMD_OTA_HTTP_TIMEOUT_MS,
+        .allow_downgrade   = AICAM_FALSE,
+        .min_version       = 1,
+        .progress_cb       = remote_cmd_ota_progress_cb,
+        .progress_ctx      = &pctx,
+    };
 
-    if (fw_type == FIRMWARE_FSBL) {
-        if (payload_size == 0 || payload_size > FSBL_SIZE) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "FSBL payload size out of range",
-                                   AICAM_ERROR_INVALID_DATA, is_last_try);
+    ota_http_quiesce_ctx_t quiesce = {0};
+    ota_http_fetch_result_t fres;
+    aicam_result_t r = ota_http_fetch_and_flash(&fp, &quiesce, &fres);
+    if (r != AICAM_OK) {
+        ota_http_restore_after_flash(&quiesce, remote_cmd_is_lp_fast_wake());
+        ota_set_external_busy(AICAM_FALSE);
+        if (!fres.flash_erased && !is_last_try && remote_cmd_ota_is_retryable(r)) {
+            remote_cmd_publish_status_code(job, "downloading", AICAM_TRUE, 200,
+                                           fres.message[0] ? fres.message
+                                                           : "HTTP transient error; retrying",
+                                           NULL);
+            return r;
         }
-        fsbl_stage = (uint8_t *)buffer_calloc_ex(1, payload_size, BUFFER_MEMORY_TYPE_PSRAM);
-        if (!fsbl_stage) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "oom staging FSBL", AICAM_ERROR_NO_MEMORY, is_last_try);
-        }
-
-        uint32_t got = 0;
-        last_pct = 0;
-        last_progress_ms = (uint32_t)rtc_get_uptime_ms();
-        remote_cmd_publish_ota_progress(job, "downloading",
-                                        (uint32_t)sizeof(ota_header_t), package_total,
-                                        &last_pct, &last_progress_ms);
-        while (got < payload_size) {
-            uint32_t remain = payload_size - got;
-            int want = (remain > REMOTE_CMD_READ_CHUNK) ? REMOTE_CMD_READ_CHUNK : (int)remain;
-            int rd = http_client_read(client, (char *)fsbl_stage + got, want);
-            if (rd <= 0) {
-                fail_msg = (rd < 0) ? "HTTP read failed" : "incomplete download; slot not switched";
-                result = AICAM_ERROR_NETWORK;
-                break;
-            }
-            got += (uint32_t)rd;
-            remote_cmd_publish_ota_progress(job, "downloading",
-                                            (uint32_t)sizeof(ota_header_t) + got,
-                                            package_total, &last_pct, &last_progress_ms);
-        }
-        http_client_cleanup(client);
-        client = NULL;
-
-        if (result != AICAM_OK || got != payload_size) {
-            return remote_ota_fail(job, &client, NULL, &fsbl_stage, &flash_quiesced, &external_busy,
-                                   fail_msg ? fail_msg : "incomplete download; slot not switched",
-                                   AICAM_ERROR_NETWORK, is_last_try);
-        }
-
-        running_crc = remote_cmd_crc32_update(running_crc, fsbl_stage, payload_size);
-        running_crc ^= 0xFFFFFFFFu;
-        if (running_crc != header->fw_crc32) {
-            return remote_ota_fail(job, &client, NULL, &fsbl_stage, &flash_quiesced, &external_busy,
-                                   "CRC32 verification failed", AICAM_ERROR_CHECKSUM, is_last_try);
-        }
-        LOG_SVC_INFO("remote_cmd FSBL staged OK: %u bytes, CRC 0x%08X",
-                     payload_size, running_crc);
-
-        {
-            cJSON *extra = cJSON_CreateObject();
-            if (extra) {
-                cJSON_AddNumberToObject(extra, "percent", 0);
-                cJSON_AddNumberToObject(extra, "total", expected_written);
-            }
-            remote_cmd_publish_status(job, "writing", AICAM_TRUE, "flashing", extra);
-            if (extra) {
-                cJSON_Delete(extra);
-            }
-        }
-
-        remote_cmd_ota_quiesce_for_flash();
-        flash_quiesced = AICAM_TRUE;
-        if (fw_type == FIRMWARE_AI_1 || fw_type == FIRMWARE_AI_2) {
-            /* Single-slot XIP AI partition: unload model before erasing so a failed
-             * transfer can never restart NPU inference against erased 0xFF flash. */
-            ai_unload_model();
-            g_rc.ota_ai_flash_touched = AICAM_TRUE;
-        }
-        if (ota_upgrade_begin(&handle, fw_type, &fw_header) != 0) {
-            return remote_ota_fail(job, &client, NULL, &fsbl_stage, &flash_quiesced, &external_busy,
-                                   "upgrade_begin failed", AICAM_ERROR, is_last_try);
-        }
-
-        last_pct = 0;
-        last_progress_ms = (uint32_t)rtc_get_uptime_ms();
-        page_pos = 0;
-        while (written < expected_written) {
-            uint32_t remain = expected_written - written;
-            size_t n = (remain > REMOTE_CMD_READ_CHUNK) ? REMOTE_CMD_READ_CHUNK : remain;
-            if (remote_cmd_ota_flash_write(&handle, fsbl_stage + written, n,
-                                           page_buf, &page_pos) != 0) {
-                fail_msg = "write chunk failed";
-                result = AICAM_ERROR_IO;
-                break;
-            }
-            written += (uint32_t)n;
-            remote_cmd_publish_ota_progress(job, "writing", written, expected_written,
-                                            &last_pct, &last_progress_ms);
-        }
-        if (result == AICAM_OK &&
-            remote_cmd_ota_flash_flush(&handle, page_buf, &page_pos) != 0) {
-            fail_msg = "write chunk failed";
-            result = AICAM_ERROR_IO;
-        }
-        buffer_free(fsbl_stage);
-        fsbl_stage = NULL;
-
-        if (result != AICAM_OK || written != expected_written) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   fail_msg ? fail_msg : "flash write incomplete",
-                                   result, is_last_try);
-        }
-    } else {
-        http_client_cleanup(client);
-        client = NULL;
-        LOG_SVC_INFO("remote_cmd OTA erase-before-stream: type=%d pkg=%u",
-                     (int)fw_type, package_total);
-
-        {
-            cJSON *extra = cJSON_CreateObject();
-            if (extra) {
-                cJSON_AddNumberToObject(extra, "percent", 0);
-                cJSON_AddNumberToObject(extra, "total", expected_written);
-            }
-            remote_cmd_publish_status(job, "writing", AICAM_TRUE, "flashing", extra);
-            if (extra) {
-                cJSON_Delete(extra);
-            }
-        }
-        remote_cmd_ota_quiesce_for_flash();
-        flash_quiesced = AICAM_TRUE;
-        if (fw_type == FIRMWARE_AI_1 || fw_type == FIRMWARE_AI_2) {
-            /* Single-slot XIP AI partition: unload model before erasing so a failed
-             * transfer can never restart NPU inference against erased 0xFF flash. */
-            ai_unload_model();
-            g_rc.ota_ai_flash_touched = AICAM_TRUE;
-        }
-        if (ota_upgrade_begin(&handle, fw_type, &fw_header) != 0) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "upgrade_begin failed", AICAM_ERROR, is_last_try);
-        }
-
-        fail_msg = NULL;
-        http_fail = AICAM_ERROR_IO;
-        client = remote_cmd_ota_http_open(job->ota_url, &fail_msg, &http_fail);
-        if (!client) {
-            /* Slot already erased — never retry (would re-erase). */
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   fail_msg,
-                                   (http_fail == AICAM_ERROR_NETWORK) ? AICAM_ERROR_IO
-                                                                      : http_fail,
-                                   AICAM_TRUE);
-        }
-
-        uint8_t hdr2[sizeof(ota_header_t)];
-        if (remote_cmd_ota_read_header(client, hdr2, &fail_msg) != AICAM_OK) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   fail_msg, AICAM_ERROR_IO, AICAM_TRUE);
-        }
-        if (memcmp(hdr2, hdr_raw, sizeof(ota_header_t)) != 0) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "header changed on re-GET",
-                                   AICAM_ERROR_INVALID_DATA, AICAM_TRUE);
-        }
-
-        page_pos = 0;
-        if (write_ota_header) {
-            if (remote_cmd_ota_flash_write(&handle, hdr_raw, sizeof(ota_header_t),
-                                           page_buf, &page_pos) != 0) {
-                return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                       "write header failed", AICAM_ERROR_IO, AICAM_TRUE);
-            }
-            written = (uint32_t)sizeof(ota_header_t);
-        }
-        LOG_SVC_INFO("remote_cmd OTA streaming: write_header=%d expected=%u base=0x%x",
-                     (int)write_ota_header, expected_written, handle.base_offset);
-        last_pct = 0;
-        last_progress_ms = (uint32_t)rtc_get_uptime_ms();
-        remote_cmd_publish_ota_progress(job, "writing", written, expected_written,
-                                        &last_pct, &last_progress_ms);
-
-        chunk = buffer_calloc(1, REMOTE_CMD_READ_CHUNK);
-        if (!chunk) {
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "oom", AICAM_ERROR_NO_MEMORY, AICAM_TRUE);
-        }
-
-        int rd = 0;
-        while ((rd = http_client_read(client, chunk, REMOTE_CMD_READ_CHUNK)) > 0) {
-            if ((uint32_t)rd > (expected_written - written)) {
-                fail_msg = "received more bytes than package size";
-                result = AICAM_ERROR_INVALID_DATA;
-                break;
-            }
-            running_crc = remote_cmd_crc32_update(running_crc, (const uint8_t *)chunk, (size_t)rd);
-            if (remote_cmd_ota_flash_write(&handle, (const uint8_t *)chunk, (size_t)rd,
-                                           page_buf, &page_pos) != 0) {
-                fail_msg = "write chunk failed";
-                result = AICAM_ERROR_IO;
-                break;
-            }
-            written += (uint32_t)rd;
-            remote_cmd_publish_ota_progress(job, "writing", written, expected_written,
-                                            &last_pct, &last_progress_ms);
-        }
-        if (result == AICAM_OK &&
-            remote_cmd_ota_flash_flush(&handle, page_buf, &page_pos) != 0) {
-            fail_msg = "write chunk failed";
-            result = AICAM_ERROR_IO;
-        }
-        buffer_free(chunk);
-        chunk = NULL;
-        http_client_cleanup(client);
-        client = NULL;
-
-        if (result != AICAM_OK || rd < 0) {
-            aicam_result_t code = (result != AICAM_OK) ? result : AICAM_ERROR_IO;
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   fail_msg ? fail_msg : "HTTP read/write failed",
-                                   code, AICAM_TRUE);
-        }
-        if (written != expected_written) {
-            LOG_SVC_ERROR("remote_cmd OTA short write: got %u expected %u",
-                          written, expected_written);
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "incomplete download; slot not switched",
-                                   AICAM_ERROR_IO, AICAM_TRUE);
-        }
-
-        running_crc ^= 0xFFFFFFFFu;
-        if (running_crc != header->fw_crc32) {
-            LOG_SVC_ERROR("remote_cmd OTA CRC mismatch: calc=0x%08X header=0x%08X",
-                          running_crc, header->fw_crc32);
-            return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                                   "CRC32 verification failed",
-                                   AICAM_ERROR_CHECKSUM, AICAM_TRUE);
-        }
-    }
-
-    if (remote_cmd_ota_verify_flash_crc(handle.base_offset, write_ota_header,
-                                        payload_size, header->fw_crc32) != AICAM_OK) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "flash readback CRC failed; slot not switched",
-                               AICAM_ERROR_CHECKSUM, AICAM_TRUE);
-    }
-
-    if (ota_upgrade_finish(&handle) != 0) {
-        return remote_ota_fail(job, &client, NULL, NULL, &flash_quiesced, &external_busy,
-                               "upgrade_finish failed", AICAM_ERROR, AICAM_TRUE);
-    }
-
-    /* Inverted NVS naming: ai_1_active == TRUE selects AI_2 (user slot). */
-    if (fw_type == FIRMWARE_AI_2) {
-        (void)json_config_set_ai_1_active(AICAM_TRUE);
-    } else if (fw_type == FIRMWARE_AI_1) {
-        (void)json_config_set_ai_1_active(AICAM_FALSE);
-    }
-    if (fw_type == FIRMWARE_WEB) {
-        (void)web_recovery_reload_assets();
-    }
-    if (fw_type == FIRMWARE_WIFI) {
-        wifi_mark_update_pending();
-    }
-
-    char ver[32] = {0};
-    (void)ota_header_get_full_version(header, ver, sizeof(ver));
-    if (!ver[0]) {
-        snprintf(ver, sizeof(ver), "%u.%u.%u.%u",
-                 header->fw_ver[0], header->fw_ver[1],
-                 header->fw_ver[2], header->fw_ver[3]);
+        remote_cmd_clear_control_retain_if_idle();
+        remote_cmd_publish_status_code(job, "failed", AICAM_FALSE,
+                                       fres.http_code ? fres.http_code : 500,
+                                       fres.message[0] ? fres.message : "OTA failed", NULL);
+        /* Once Flash was erased, return non-retryable IO so outer loop stops immediately. */
+        return fres.flash_erased ? AICAM_ERROR_IO : r;
     }
 
     ota_report_nvs_t rpt;
@@ -2682,7 +2041,14 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
     rpt.success = 1;
     rpt.fw_type = (uint8_t)fw_type;
     rpt.wake_tries = 0;
-    strncpy(rpt.version, ver, sizeof(rpt.version) - 1);
+    rpt.expected_slot = 0xFFu;
+    if (fw_type == FIRMWARE_APP) {
+        SystemState *st = get_system_state();
+        if (st) {
+            rpt.expected_slot = st->active_slot[FIRMWARE_APP];
+        }
+    }
+    strncpy(rpt.version, fres.version, sizeof(rpt.version) - 1);
     strncpy(rpt.request_id, job->request_id, sizeof(rpt.request_id) - 1);
     if (remote_cmd_save_ota_nvs(&rpt) != AICAM_OK) {
         LOG_SVC_WARN("OTA NVS pending flag write failed");
@@ -2691,9 +2057,9 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
     cJSON *extra = cJSON_CreateObject();
     if (extra) {
         cJSON_AddStringToObject(extra, "firmware_type", remote_cmd_fw_type_str(fw_type));
-        cJSON_AddStringToObject(extra, "firmware_version", ver);
-        cJSON_AddNumberToObject(extra, "bytes", written);
-        cJSON_AddNumberToObject(extra, "total", expected_written);
+        cJSON_AddStringToObject(extra, "firmware_version", fres.version);
+        cJSON_AddNumberToObject(extra, "bytes", fres.bytes_written);
+        cJSON_AddNumberToObject(extra, "total", fres.expected_written);
         cJSON_AddNumberToObject(extra, "percent", 100);
     }
 
@@ -2704,23 +2070,15 @@ static aicam_result_t remote_cmd_do_ota_update(remote_job_t *job, aicam_bool_t i
         if (extra) {
             cJSON_Delete(extra);
         }
-        /* Keep external_busy latched until HAL_NVIC_SystemReset() so no Web OTA
-         * or bundle begin can race during the drain->reset window. */
-        external_busy = AICAM_FALSE;
-        /* Keep camera/AI stopped across the short drain->reset window. */
-        g_rc.ota_stopped_camera = AICAM_FALSE;
-        g_rc.ota_stopped_ai = AICAM_FALSE;
+        /* Keep external_busy latched & camera/AI stopped across drain->reset. */
+        ota_http_quiesce_discard(&quiesce);
         remote_cmd_request_reboot_after_drain();
         return AICAM_OK;
     }
 
     /* LP fast-wake: restore helper no-ops; clear OTA mutex and finish. */
-    if (flash_quiesced) {
-        remote_cmd_ota_restore_after_flash();
-        flash_quiesced = AICAM_FALSE;
-    }
+    ota_http_restore_after_flash(&quiesce, AICAM_TRUE);
     ota_set_external_busy(AICAM_FALSE);
-    external_busy = AICAM_FALSE;
 
     remote_cmd_clear_control_retain_if_idle();
     remote_cmd_publish_status(job, "done", AICAM_TRUE,
@@ -2746,7 +2104,19 @@ static aicam_result_t remote_cmd_do_boot_report(remote_job_t *job)
 
     aicam_bool_t ok = g_rc.ota_rpt.success ? AICAM_TRUE : AICAM_FALSE;
     const char *message = "Running firmware after OTA reboot";
-    /* APP slot rollback: NVS still says success, but running version differs. */
+    /* APP slot rollback: check both active slot (catches same-version bad re-flash)
+     * and running version string. */
+    if (ok && g_rc.ota_rpt.fw_type == (uint8_t)FIRMWARE_APP &&
+        g_rc.ota_rpt.expected_slot != 0xFFu) {
+        SystemState *st = get_system_state();
+        if (st && st->active_slot[FIRMWARE_APP] != g_rc.ota_rpt.expected_slot) {
+            ok = AICAM_FALSE;
+            message = "OTA rolled back by bootloader (slot mismatch)";
+            LOG_SVC_WARN("remote_cmd boot_confirmed: expected slot %u running slot %u",
+                         (unsigned)g_rc.ota_rpt.expected_slot,
+                         (unsigned)st->active_slot[FIRMWARE_APP]);
+        }
+    }
     if (ok && g_rc.ota_rpt.fw_type == (uint8_t)FIRMWARE_APP &&
         g_rc.ota_rpt.version[0] && running[0] &&
         strcmp(g_rc.ota_rpt.version, running) != 0) {
@@ -3007,7 +2377,7 @@ aicam_result_t remote_cmd_start(void)
     }
     g_rc.submit_blocked = AICAM_FALSE;
 
-    if (!g_rc.enable && !g_rc.ota_rpt.pending) {
+    if (remote_cmd_is_lp_fast_wake() && !g_rc.enable && !g_rc.ota_rpt.pending) {
         g_rc.state = SERVICE_STATE_RUNNING;
         return AICAM_OK;
     }
@@ -3042,7 +2412,7 @@ service_state_t remote_cmd_get_state(void)
 void remote_cmd_reload_config(void)
 {
     remote_cmd_load_cfg();
-    if (g_rc.enable || g_rc.ota_rpt.pending) {
+    if (!remote_cmd_is_lp_fast_wake() || g_rc.enable || g_rc.ota_rpt.pending) {
         (void)remote_cmd_ensure_worker();
     }
 }
@@ -3052,12 +2422,14 @@ aicam_bool_t remote_cmd_is_enabled(void)
     return g_rc.enable;
 }
 
+aicam_bool_t remote_cmd_is_ota_enabled(void)
+{
+    return g_rc.ota_enable;
+}
+
 aicam_bool_t remote_cmd_should_subscribe(void)
 {
-    if (!g_rc.ota_rpt_loaded) {
-        remote_cmd_load_ota_nvs();
-    }
-    return (g_rc.enable || g_rc.ota_rpt.pending) ? AICAM_TRUE : AICAM_FALSE;
+    return g_rc.enable ? AICAM_TRUE : AICAM_FALSE;
 }
 
 aicam_bool_t remote_cmd_is_busy(void)
@@ -3097,8 +2469,13 @@ aicam_result_t remote_cmd_submit(mqtt_control_cmd_t *cmd)
         return AICAM_ERROR_INVALID_PARAM;
     }
 
-    if (!g_rc.enable) {
-        LOG_SVC_WARN("remote_cmd rejected: remote_cmd_enable is off");
+    if (cmd->cmd_type == MQTT_CMD_OTA_UPDATE && !g_rc.ota_enable) {
+        LOG_SVC_WARN("remote_cmd OTA rejected: remote_ota_enable is off");
+        return AICAM_ERROR_PERMISSION;
+    }
+
+    if (remote_cmd_is_lp_fast_wake() && !g_rc.enable) {
+        LOG_SVC_WARN("remote_cmd rejected: LP wake subscribe is off");
         return AICAM_ERROR_INVALID_STATE;
     }
 
@@ -3375,9 +2752,9 @@ void remote_cmd_on_mqtt_connected(void)
     remote_cmd_allow_submits();
     (void)remote_cmd_try_boot_report();
 
-    /* CT-Remote/1 §6.1: emit 1-shot Birth on state topic in always_online mode.
-     * Deep-sleep LP wakes skip Birth completely (0 extra packets). */
-    if (g_rc.enable &&
+    /* CT-Remote/1 §6.1: emit 1-shot Birth on state topic in always_online mode
+     * ONLY when active presence reporting is enabled (default OFF). */
+    if (mqtt_service_is_presence_enabled() &&
         !remote_cmd_is_lp_essential_wake() &&
         system_service_get_current_power_mode() != POWER_MODE_LOW_POWER &&
         remote_cmd_ensure_worker() == AICAM_OK) {
@@ -3505,7 +2882,7 @@ void remote_cmd_record_request_id(const char *request_id)
 
 void remote_cmd_publish_presence_mode_change(aicam_bool_t to_low_power)
 {
-    if (!g_rc.enable || !mqtt_service_is_connected()) {
+    if (!mqtt_service_is_presence_enabled() || !mqtt_service_is_connected()) {
         return;
     }
     if (to_low_power) {

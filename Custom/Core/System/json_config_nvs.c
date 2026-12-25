@@ -626,8 +626,107 @@ aicam_result_t json_config_load_video_stream_from_nvs(video_stream_param_t *conf
     return AICAM_OK;
 }
 
+/* ==================== HTTP/HTTPS OTA Configuration ==================== */
+
+aicam_result_t json_config_save_http_ota_to_nvs(const http_ota_config_t *config)
+{
+    if (!config) return AICAM_ERROR_INVALID_PARAM;
+
+    aicam_result_t result = AICAM_OK;
+    aicam_result_t r;
+
+    r = json_config_nvs_write_uint32(NVS_KEY_HOTA_VERSION, config->version);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota version"); result = r; }
+
+    r = json_config_nvs_write_bool(NVS_KEY_HOTA_ENABLE, config->enable);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota enable"); result = r; }
+
+    r = json_config_nvs_write_string(NVS_KEY_HOTA_URL, config->url);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota url"); result = r; }
+
+    r = json_config_nvs_write_string(NVS_KEY_HOTA_AUTH_TYPE, config->auth_type);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota auth_type"); result = r; }
+
+    r = json_config_nvs_write_string(NVS_KEY_HOTA_SECRET, config->secret);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota secret"); result = r; }
+
+    r = json_config_nvs_write_string(NVS_KEY_HOTA_CHANNEL, config->channel);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota channel"); result = r; }
+
+    uint8_t cnt = config->time_node_count;
+    if (cnt > HTTP_OTA_MAX_TIME_NODES) cnt = HTTP_OTA_MAX_TIME_NODES;
+    r = json_config_nvs_write_uint8(NVS_KEY_HOTA_NODE_CNT, cnt);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota node_cnt"); result = r; }
+
+    for (uint8_t i = 0; i < cnt; i++) {
+        char k[24];
+        snprintf(k, sizeof(k), NVS_KEY_HOTA_NODE_FMT, (unsigned)i);
+        r = json_config_nvs_write_uint32(k, config->time_nodes[i]);
+        if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save %s", k); result = r; }
+
+        snprintf(k, sizeof(k), NVS_KEY_HOTA_WDAY_FMT, (unsigned)i);
+        r = json_config_nvs_write_uint8(k, config->weekdays[i]);
+        if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save %s", k); result = r; }
+    }
+
+    r = json_config_nvs_write_uint32(NVS_KEY_HOTA_JITTER, config->jitter_sec);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota jitter"); result = r; }
+
+    r = json_config_nvs_write_uint32(NVS_KEY_HOTA_PIGGYBACK, config->piggyback_window_sec);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota piggyback"); result = r; }
+
+    r = json_config_nvs_write_uint8(NVS_KEY_HOTA_MIN_BAT, config->min_battery_pct);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota min_bat"); result = r; }
+
+    r = json_config_nvs_write_bool(NVS_KEY_HOTA_POWER_ONLY, config->power_only);
+    if (r != AICAM_OK) { LOG_CORE_ERROR("Failed to save http_ota power_only"); result = r; }
+
+    LOG_CORE_INFO("HTTP OTA configuration saved to NVS");
+    return result;
+}
+
+aicam_result_t json_config_load_http_ota_from_nvs(http_ota_config_t *config)
+{
+    if (!config) return AICAM_ERROR_INVALID_PARAM;
+
+    json_config_http_ota_defaults(config);
+
+    uint32_t u32 = 0;
+    uint8_t  u8  = 0;
+    aicam_bool_t b = AICAM_FALSE;
+
+    if (json_config_nvs_read_uint32(NVS_KEY_HOTA_VERSION, &u32) == AICAM_OK) config->version = u32;
+    if (json_config_nvs_read_bool  (NVS_KEY_HOTA_ENABLE, &b) == AICAM_OK) config->enable = b;
+    json_config_nvs_read_string(NVS_KEY_HOTA_URL, config->url, sizeof(config->url));
+    json_config_nvs_read_string(NVS_KEY_HOTA_AUTH_TYPE, config->auth_type, sizeof(config->auth_type));
+    json_config_nvs_read_string(NVS_KEY_HOTA_SECRET, config->secret, sizeof(config->secret));
+    json_config_nvs_read_string(NVS_KEY_HOTA_CHANNEL, config->channel, sizeof(config->channel));
+
+    if (json_config_nvs_read_uint8(NVS_KEY_HOTA_NODE_CNT, &u8) == AICAM_OK) {
+        if (u8 > HTTP_OTA_MAX_TIME_NODES) u8 = HTTP_OTA_MAX_TIME_NODES;
+        config->time_node_count = u8;
+        for (uint8_t i = 0; i < u8; i++) {
+            char k[24];
+            snprintf(k, sizeof(k), NVS_KEY_HOTA_NODE_FMT, (unsigned)i);
+            if (json_config_nvs_read_uint32(k, &u32) == AICAM_OK) config->time_nodes[i] = u32;
+            snprintf(k, sizeof(k), NVS_KEY_HOTA_WDAY_FMT, (unsigned)i);
+            uint8_t wd = 0;
+            if (json_config_nvs_read_uint8(k, &wd) == AICAM_OK) config->weekdays[i] = wd;
+        }
+    }
+
+    if (json_config_nvs_read_uint32(NVS_KEY_HOTA_JITTER, &u32) == AICAM_OK) config->jitter_sec = u32;
+    if (json_config_nvs_read_uint32(NVS_KEY_HOTA_PIGGYBACK, &u32) == AICAM_OK) config->piggyback_window_sec = u32;
+    if (json_config_nvs_read_uint8 (NVS_KEY_HOTA_MIN_BAT, &u8) == AICAM_OK) config->min_battery_pct = u8;
+    if (json_config_nvs_read_bool  (NVS_KEY_HOTA_POWER_ONLY, &b) == AICAM_OK) config->power_only = b;
+
+    json_config_http_ota_normalize(config);
+    return AICAM_OK;
+}
+
 #define CERT_DIR              "/certs"
 #define WEBHOOK_CA_CERT_PATH  "/certs/webhook_ca.pem"
+#define HTTP_OTA_CA_CERT_PATH "/certs/http_ota_ca.pem"
 
 void json_config_ensure_cert_dir(void)
 {
@@ -652,7 +751,7 @@ aicam_result_t json_config_get_webhook_ca_cert(char **cert_data, size_t *cert_le
     }
 
     struct stat st = {0};
-    if (flash_lfs_stat(path, &st) != 0 || st.st_size == 0) {
+    if (flash_lfs_stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 8192) {
         return AICAM_ERROR;
     }
 
@@ -719,6 +818,89 @@ aicam_result_t json_config_delete_webhook_ca_cert(void)
 
     json_config_nvs_write_string(NVS_KEY_WEBHOOK_CA_CERT_PATH, "");
     LOG_CORE_INFO("Webhook CA certificate deleted");
+    return AICAM_OK;
+}
+
+aicam_result_t json_config_get_http_ota_ca_cert(char **cert_data, size_t *cert_len)
+{
+    if (!cert_data || !cert_len) return AICAM_ERROR_INVALID_PARAM;
+
+    *cert_data = NULL;
+    *cert_len = 0;
+
+    char path[128] = {0};
+    if (json_config_nvs_read_string(NVS_KEY_HOTA_CA_CERT_PATH, path, sizeof(path)) != AICAM_OK || path[0] == '\0') {
+        return AICAM_ERROR;
+    }
+
+    struct stat st = {0};
+    if (flash_lfs_stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 8192) {
+        return AICAM_ERROR;
+    }
+
+    char *buf = (char *)buffer_calloc(1, st.st_size + 1);
+    if (!buf) return AICAM_ERROR_NO_MEMORY;
+
+    void *fd = flash_lfs_fopen(path, "r");
+    if (!fd) {
+        buffer_free(buf);
+        return AICAM_ERROR;
+    }
+
+    int read_len = flash_lfs_fread(fd, buf, st.st_size);
+    flash_lfs_fclose(fd);
+
+    if (read_len <= 0 || strncmp(buf, "-----BEGIN", 10) != 0) {
+        buffer_free(buf);
+        return AICAM_ERROR;
+    }
+
+    *cert_data = buf;
+    *cert_len = (size_t)read_len;
+    return AICAM_OK;
+}
+
+aicam_result_t json_config_set_http_ota_ca_cert(const char *cert_data, size_t cert_len)
+{
+    if (!cert_data || cert_len == 0 || cert_len > 8192u) return AICAM_ERROR_INVALID_PARAM;
+
+    json_config_ensure_cert_dir();
+    void *fd = flash_lfs_fopen(HTTP_OTA_CA_CERT_PATH, "w");
+    if (!fd) {
+        LOG_CORE_ERROR("Failed to open HTTP OTA CA cert file for writing");
+        return AICAM_ERROR;
+    }
+
+    int written = flash_lfs_fwrite(fd, cert_data, cert_len);
+    flash_lfs_fclose(fd);
+
+    if (written != (int)cert_len) {
+        LOG_CORE_ERROR("Failed to write HTTP OTA CA cert file (%d/%zu)", written, cert_len);
+        flash_lfs_remove(HTTP_OTA_CA_CERT_PATH);
+        return AICAM_ERROR;
+    }
+
+    aicam_result_t result = json_config_nvs_write_string(NVS_KEY_HOTA_CA_CERT_PATH, HTTP_OTA_CA_CERT_PATH);
+    if (result != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save HTTP OTA CA cert path to NVS");
+        return result;
+    }
+
+    LOG_CORE_INFO("HTTP OTA CA certificate saved to %s (%zu bytes)", HTTP_OTA_CA_CERT_PATH, cert_len);
+    return AICAM_OK;
+}
+
+aicam_result_t json_config_delete_http_ota_ca_cert(void)
+{
+    char path[128] = {0};
+    json_config_nvs_read_string(NVS_KEY_HOTA_CA_CERT_PATH, path, sizeof(path));
+
+    if (path[0]) {
+        flash_lfs_remove(path);
+    }
+
+    json_config_nvs_write_string(NVS_KEY_HOTA_CA_CERT_PATH, "");
+    LOG_CORE_INFO("HTTP OTA CA certificate deleted");
     return AICAM_OK;
 }
 
@@ -1707,6 +1889,18 @@ aicam_result_t json_config_save_mqtt_service_config_to_nvs(const mqtt_service_co
         result = rc_res;
     }
 
+    rc_res = json_config_nvs_write_bool(NVS_KEY_MQTT_REMOTE_OTA_ENABLE, config->remote_ota_enable);
+    if (rc_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT remote_ota_enable to NVS");
+        result = rc_res;
+    }
+
+    rc_res = json_config_nvs_write_bool(NVS_KEY_MQTT_PRESENCE_ENABLE, config->presence_enable);
+    if (rc_res != AICAM_OK) {
+        LOG_CORE_ERROR("Failed to save MQTT presence_enable to NVS");
+        result = rc_res;
+    }
+
     rc_res = json_config_nvs_write_uint32(NVS_KEY_MQTT_REMOTE_CMD_LISTEN, config->remote_cmd_listen_ms);
     if (rc_res != AICAM_OK) {
         LOG_CORE_ERROR("Failed to save MQTT remote_cmd_listen_ms to NVS");
@@ -1980,6 +2174,11 @@ aicam_result_t json_config_save_to_nvs(const aicam_global_config_t *config)
     if (result != AICAM_OK)
         LOG_CORE_ERROR("Failed to save video stream parameters to NVS");
 
+    // Save HTTP OTA configuration
+    result = json_config_save_http_ota_to_nvs(&config->http_ota);
+    if (result != AICAM_OK)
+        LOG_CORE_ERROR("Failed to save HTTP OTA configuration to NVS");
+
     LOG_CORE_INFO("All config saved to NVS successfully");
     return AICAM_OK;
 }
@@ -2238,6 +2437,9 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
 
     // Load live video stream parameters (idempotent — defaults when keys missing)
     json_config_load_video_stream_from_nvs(&config->video_stream);
+
+    // Load HTTP OTA configuration (idempotent — defaults when keys missing)
+    json_config_load_http_ota_from_nvs(&config->http_ota);
 
     // Load device service configuration - image config
     result = json_config_nvs_read_uint32(NVS_KEY_IMAGE_BRIGHTNESS, &temp_uint32);
@@ -3207,6 +3409,18 @@ aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config)
         config->mqtt_service.remote_cmd_enable = temp_bool;
     else
         json_config_nvs_write_bool(NVS_KEY_MQTT_REMOTE_CMD_ENABLE, config->mqtt_service.remote_cmd_enable);
+
+    result = json_config_nvs_read_bool(NVS_KEY_MQTT_REMOTE_OTA_ENABLE, &temp_bool);
+    if (result == AICAM_OK)
+        config->mqtt_service.remote_ota_enable = temp_bool;
+    else
+        json_config_nvs_write_bool(NVS_KEY_MQTT_REMOTE_OTA_ENABLE, config->mqtt_service.remote_ota_enable);
+
+    result = json_config_nvs_read_bool(NVS_KEY_MQTT_PRESENCE_ENABLE, &temp_bool);
+    if (result == AICAM_OK)
+        config->mqtt_service.presence_enable = temp_bool;
+    else
+        json_config_nvs_write_bool(NVS_KEY_MQTT_PRESENCE_ENABLE, config->mqtt_service.presence_enable);
 
     result = json_config_nvs_read_uint32(NVS_KEY_MQTT_REMOTE_CMD_LISTEN, &temp_uint32);
     if (result == AICAM_OK) {

@@ -188,9 +188,12 @@ typedef struct {
                                           * appends - never the reverse. */
     osMessageQueueId_t queue;
     osThreadId_t       task_handle;
-    volatile aicam_bool_t flush_active;  /* true while do_flush_pass is running - lets the
-                                          * sleep path wait for an in-progress flush to finish
-                                          * before cutting power (avoids abandoning an upload) */
+    volatile uint32_t active_flushes;    /* count of in-flight flush/drain passes (EV_KICK +
+                                          * upload_coordinator_drain) - prevents concurrent
+                                          * callers from clobbering a shared boolean before sleep */
+    volatile uint32_t queued_kicks;      /* count of queued EV_KICK events not yet picked up by
+                                          * upload_task - closes the prio 32 -> 40 race and
+                                          * multi-kick race where MainThread sleeps prematurely */
 
     capture_upload_config_t cfg;            /* cached copy, reloaded via EV_RELOAD */
     FS_Type_t          active_fs;           /* AUTO resolves here */
@@ -2244,6 +2247,20 @@ static bool record_already_handled(FS_Type_t fs, const char *id, const cJSON *me
     return true;
 }
 
+/* Dispatch one MQTT capture report honoring mqtt_service.report_content:
+ * metadata_only sends metadata + device_info + ai_result without the image;
+ * full sends single-shot or chunked image via mqtt_service_publish_image_auto. */
+static int mqtt_publish_capture_payload(const uint8_t *jpeg,
+                                        uint32_t jpeg_size,
+                                        const mqtt_image_metadata_t *meta,
+                                        const mqtt_ai_result_t *ai_ptr)
+{
+    if (mqtt_service_get_report_content() == MQTT_REPORT_CONTENT_METADATA_ONLY) {
+        return mqtt_service_publish_ai_result(NULL, meta, ai_ptr, -1);
+    }
+    return mqtt_service_publish_image_auto(NULL, jpeg, jpeg_size, meta, ai_ptr, 0);
+}
+
 /* MQTT pipeline publish: load + publish (no ack wait). On success returns
  * AICAM_OK and *out_msg_id = the MQTT packet id. On failure bumps retry and
  * returns the error. Caller frees nothing - jpeg is freed internally. */
@@ -2284,7 +2301,7 @@ static aicam_result_t record_publish_mqtt(FS_Type_t fs, const char *id, int *out
             ai_owned = AICAM_TRUE;
         }
 
-        int rc = mqtt_service_publish_image_auto(NULL, jpeg, jpeg_size, &m, ai_ptr, 0);
+        int rc = mqtt_publish_capture_payload(jpeg, jpeg_size, &m, ai_ptr);
         if (ai_owned) {
             mqtt_service_release_ai_result(&ai_from_disk);
         }
@@ -2614,7 +2631,7 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                 }
             }
 
-            int rc = mqtt_service_publish_image_auto(NULL, jpeg, m.size, &m, ai_ptr, 0);
+            int rc = mqtt_publish_capture_payload(jpeg, m.size, &m, ai_ptr);
             if (ai_owned) {
                 mqtt_service_release_ai_result(&ai_from_disk);
             }
@@ -2802,7 +2819,6 @@ static void do_flush_pass(void)
         return;
     }
 
-    g_up.flush_active = AICAM_TRUE;
     FS_Type_t fs = g_up.active_fs;
 
     /* Phase 1: collect all pending record ids. No count cap - the flush is
@@ -3007,16 +3023,27 @@ static void upload_task(void *arg)
              * and skips, so the upload never fires. If the service isn't running
              * (skip_network wake), wait_for_upload_channel returns immediately.
              *
-             * Set flush_active BEFORE the wait so the sleep path
-             * (wait_upload_before_sleep) knows we're busy and doesn't cut
-             * power mid-wait. */
+             * Set flush_active BEFORE decrementing queued_kicks under IRQ lock so
+             * is_flushing() never has a false-negative gap while sleep waits on
+             * upload_co, even when multiple kicks are queued back-to-back. */
+            {
+                TX_INTERRUPT_SAVE_AREA
+                TX_DISABLE
+                g_up.active_flushes++;
+                if (g_up.queued_kicks > 0u) g_up.queued_kicks--;
+                TX_RESTORE
+            }
             if (osMutexAcquire(g_up.mutex, osWaitForever) == osOK) {
-                g_up.flush_active = AICAM_TRUE;
                 if (wait_for_upload_channel(30000) == AICAM_OK) {
                     do_flush_pass();
                 }
-                g_up.flush_active = AICAM_FALSE;
                 osMutexRelease(g_up.mutex);
+            }
+            {
+                TX_INTERRUPT_SAVE_AREA
+                TX_DISABLE
+                if (g_up.active_flushes > 0u) g_up.active_flushes--;
+                TX_RESTORE
             }
             break;
         case EV_RELOAD:
@@ -3161,16 +3188,22 @@ aicam_result_t upload_coordinator_start(void)
     }
     g_up.state = SERVICE_STATE_RUNNING;
 
-    /* Initial sweep: any leftover pending from prior boot can flush now -
-     * EXCEPT in INSTANT mode. This wake's capture is persisted PENDING and
-     * the wakeup task then uploads it synchronously; both paths wait for
-     * MQTT, so the boot-time sweep races the sync upload on the SAME record
-     * and both publish it (double upload; 2026-09-21 wake log: two identical
-     * "Publishing image" + two "upload ok" for one cap id). In INSTANT mode
-     * leftover pending drains via the success-kick after the current
-     * capture's upload (enqueue_capture) instead - same wake, seconds later. */
-    if (g_up.cfg.mode != CAPTURE_MODE_INSTANT) {
-        upload_coordinator_kick();
+    /* Initial sweep:
+     * - INSTANT: skipped here to avoid double-upload race with sync capture
+     *   (drains via enqueue_capture success-kick instead).
+     * - SCHEDULED: never flush blindly at boot; scheduled flushes are triggered
+     *   exclusively at configured flush nodes (LP need_flush or awake poll).
+     *   Otherwise a pure HTTP OTA / confirm wake would prematurely upload
+     *   pending photos ahead of schedule.
+     * - BATCH: only sweep at boot when an overdue backlog ALREADY meets
+     *   batch_count (e.g. interrupted prior flush). Below threshold, wait for
+     *   enqueue_capture() to cross batch_count so pure HTTP OTA wakes (or the
+     *   N-th capture wake before capture finishes) never split a batch.
+     * - LOCAL_ONLY: never uploads. */
+    if (g_up.cfg.mode == CAPTURE_MODE_BATCH && g_up.active_fs != FS_MAX) {
+        if (count_state(g_up.active_fs, RECORD_STATE_PENDING) >= g_up.cfg.batch_count) {
+            upload_coordinator_kick();
+        }
     }
     UPLOAD_LOG("start ok, state=RUNNING\r\n");
     return AICAM_OK;
@@ -3214,6 +3247,13 @@ aicam_result_t upload_coordinator_stop(void)
         upload_event_t stale_ev;
         while (osMessageQueueGet(g_up.queue, &stale_ev, NULL, 0) == osOK) {}
     }
+    {
+        TX_INTERRUPT_SAVE_AREA
+        TX_DISABLE
+        g_up.queued_kicks = 0u;
+        g_up.active_flushes = 0u;
+        TX_RESTORE
+    }
     (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE);
     g_up.state = SERVICE_STATE_INITIALIZED;
     return AICAM_OK;
@@ -3246,8 +3286,20 @@ communication_type_t upload_coordinator_get_required_comm_type(void)
 aicam_result_t upload_coordinator_kick(void)
 {
     if (!g_up.running) return AICAM_ERROR_NOT_INITIALIZED;
+    {
+        TX_INTERRUPT_SAVE_AREA
+        TX_DISABLE
+        g_up.queued_kicks++;
+        TX_RESTORE
+    }
     upload_event_t ev = EV_KICK;
     osStatus_t st = osMessageQueuePut(g_up.queue, &ev, 0, 0);
+    if (st != osOK) {
+        TX_INTERRUPT_SAVE_AREA
+        TX_DISABLE
+        if (g_up.queued_kicks > 0u) g_up.queued_kicks--;
+        TX_RESTORE
+    }
     return (st == osOK) ? AICAM_OK : AICAM_ERROR;
 }
 
@@ -3377,27 +3429,42 @@ aicam_result_t upload_coordinator_drain(uint32_t timeout_ms)
      * same mutex the worker uses for EV_KICK. This avoids osEventFlags (which
      * is unreliable on this ThreadX port) and guarantees the caller that
      * pending/ has been swept before we return. */
+    {
+        TX_INTERRUPT_SAVE_AREA
+        TX_DISABLE
+        g_up.active_flushes++;
+        TX_RESTORE
+    }
     if (osMutexAcquire(g_up.mutex, timeout_ms) != osOK) {
+        TX_INTERRUPT_SAVE_AREA
+        TX_DISABLE
+        if (g_up.active_flushes > 0u) g_up.active_flushes--;
+        TX_RESTORE
         return AICAM_ERROR_TIMEOUT;
     }
-    /* Set flush_active BEFORE the channel wait so the sleep path
-     * (wait_upload_before_sleep) sees we're busy and doesn't cut power
-     * mid-wait. Without this, the upload task could be waiting for MQTT
-     * while the main task sleeps and abandons it. */
-    g_up.flush_active = AICAM_TRUE;
     if (wait_for_upload_channel(timeout_ms) == AICAM_OK) {
         do_flush_pass();
     } else {
         UPLOAD_LOG("drain: channel not ready after wait, skipping flush\r\n");
     }
-    g_up.flush_active = AICAM_FALSE;
     osMutexRelease(g_up.mutex);
+    {
+        TX_INTERRUPT_SAVE_AREA
+        TX_DISABLE
+        if (g_up.active_flushes > 0u) g_up.active_flushes--;
+        TX_RESTORE
+    }
     return AICAM_OK;
 }
 
 aicam_bool_t upload_coordinator_is_flushing(void)
 {
-    return g_up.flush_active;
+    TX_INTERRUPT_SAVE_AREA
+    TX_DISABLE
+    aicam_bool_t busy = (g_up.active_flushes > 0u || g_up.queued_kicks > 0u)
+                            ? AICAM_TRUE : AICAM_FALSE;
+    TX_RESTORE
+    return busy;
 }
 
 /* Time the current pending backlog needs for a flush pass, so the sleep path
@@ -3482,7 +3549,7 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
             }
         }
         if (mqtt_service_is_running() && mqtt_service_is_connected()) {
-            int rc = mqtt_service_publish_image_auto(NULL, jpeg_buffer, jpeg_size, meta_in, ai_result, 0);
+            int rc = mqtt_publish_capture_payload(jpeg_buffer, jpeg_size, meta_in, ai_result);
             if (rc >= 0) {
                 uint32_t puback_timeout = 5000 + (jpeg_size / 10240) * 2000;
                 if (puback_timeout > 60000) puback_timeout = 60000;
@@ -3795,7 +3862,7 @@ aicam_result_t upload_coordinator_get_status(upload_coordinator_status_t *out)
     }
     out->storage_full = g_up.storage_full;   /* after the staleness check above */
     wake_event_t ev;
-    out->next_scheduled_at = wake_scheduler_next_event(now_unix(), 24 * 3600, &ev);
+    out->next_scheduled_at = wake_scheduler_next_capture_or_upload(now_unix(), 24 * 3600, &ev);
     return AICAM_OK;
 }
 

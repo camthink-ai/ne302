@@ -47,6 +47,8 @@ export interface MqttAdvanced {
   state_topic?: string;
   effective_state_topic?: string;
   remote_cmd_enable: boolean;
+  remote_ota_enable: boolean;
+  presence_enable: boolean;
   remote_cmd_listen_ms: number;
   chunk_enable: boolean;
   chunk_threshold: number;

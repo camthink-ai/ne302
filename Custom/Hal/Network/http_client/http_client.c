@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <stddef.h>
 #include "Log/debug.h"
@@ -64,6 +65,7 @@ struct http_client {
     int status_code;
     int64_t content_length;   /* -1 = chunked or unknown */
     int is_chunked;
+    int retry_after_sec;      /* -1 = absent or non-numeric */
     char *location;           /* Location header value for 3xx redirects */
     char *recv_buf;           /* buffer for recv */
     int recv_buf_len;
@@ -88,11 +90,11 @@ static int parse_url(http_client_handle_t client, const char *url)
     if (client == NULL || url == NULL) return HTTP_ERR_INVALID_ARG;
 
     p = url;
-    if (strncmp(p, "https://", 8) == 0) {
+    if (strncasecmp(p, "https://", 8) == 0) {
         client->use_https = 1;
         client->port = HTTPS_DEFAULT_PORT;
         host_start = p + 8;
-    } else if (strncmp(p, "http://", 7) == 0) {
+    } else if (strncasecmp(p, "http://", 7) == 0) {
         client->use_https = 0;
         client->port = HTTP_DEFAULT_PORT;
         host_start = p + 7;
@@ -266,6 +268,13 @@ static void parse_header_line(http_client_handle_t client, const char *line)
         client->content_length = (int64_t)atoll(v);
     } else if ((size_t)(colon - line) == 17 && strncasecmp(line, "Transfer-Encoding", 17) == 0) {
         if (strncasecmp(v, "chunked", 7) == 0) client->is_chunked = 1;
+    } else if ((size_t)(colon - line) == 11 && strncasecmp(line, "Retry-After", 11) == 0) {
+        if (isdigit((unsigned char)*v)) {
+            long sec = strtol(v, NULL, 10);
+            if (sec >= 0 && sec <= 7 * 86400L) {
+                client->retry_after_sec = (int)sec;
+            }
+        }
     } else if ((size_t)(colon - line) == 8 && strncasecmp(line, "Location", 8) == 0) {
         size_t vlen = strlen(v);
         while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
@@ -289,6 +298,7 @@ http_client_handle_t http_client_init(const http_client_config_t *config)
 
     client->port = 0;
     client->content_length = -1;
+    client->retry_after_sec = -1;
     client->timeout_ms = HTTP_CLIENT_DEFAULT_TIMEOUT_MS;
     client->buffer_size = HTTP_CLIENT_DEFAULT_BUF_SIZE;
     client->chunk_remaining = -1;
@@ -404,7 +414,12 @@ static int build_request(http_client_handle_t client, char *buf, int buf_size)
         content_len = client->post_len;
 
     n += snprintf(buf + n, buf_size - n, "%s %s " HTTP_PROTOCOL CRLF, meth, client->path);
-    n += snprintf(buf + n, buf_size - n, "Host: %s" CRLF, client->host);
+    if ((client->use_https && client->port != HTTPS_DEFAULT_PORT) ||
+        (!client->use_https && client->port != HTTP_DEFAULT_PORT)) {
+        n += snprintf(buf + n, buf_size - n, "Host: %s:%d" CRLF, client->host, client->port);
+    } else {
+        n += snprintf(buf + n, buf_size - n, "Host: %s" CRLF, client->host);
+    }
     n += snprintf(buf + n, buf_size - n, "User-Agent: %s" CRLF, client->user_agent);
     if (content_len > 0) {
         n += snprintf(buf + n, buf_size - n, "Content-Length: %d" CRLF, content_len);
@@ -435,6 +450,7 @@ int http_client_perform(http_client_handle_t client)
     client->status_code = 0;
     client->content_length = -1;
     client->is_chunked = 0;
+    client->retry_after_sec = -1;
     client->recv_buf_off = 0;
     client->recv_buf_used = 0;
     client->body_read = 0;
@@ -567,6 +583,11 @@ bool http_client_is_chunked(http_client_handle_t client)
 const char *http_client_get_location(http_client_handle_t client)
 {
     return client ? client->location : NULL;
+}
+
+int http_client_get_retry_after(http_client_handle_t client)
+{
+    return client ? client->retry_after_sec : -1;
 }
 
 /* Read next chunk size line (chunked). On return chunk_remaining is set. */

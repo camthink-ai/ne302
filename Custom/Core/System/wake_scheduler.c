@@ -9,6 +9,9 @@
 #include "json_config_mgr.h"
 #include "debug.h"
 #include "storage.h"
+#include "cmsis_os2.h"
+#include "tx_api.h"
+#include "stm32n6xx_hal.h"
 
 #include <string.h>
 #include <stdint.h>
@@ -18,19 +21,55 @@
 
 #define WAKE_STATE_MAGIC   0x57414B45u  /* 'W' 'A' 'K' 'E' */
 #define WAKE_STATE_NVS_KEY "wake/state"
+#define WAKE_OTA_DEFER_EARLY_TOL_SEC  5u
+#define WAKE_OTA_DEFER_STALE_SEC      (24u * 3600u)
 
-/* Persisted last-handled markers only — the interval-capture grid phase now
- * lives in the work-mode config (timer_trigger.anchor_time / start_time),
- * so this state is purely a dedup high-water mark, never a schedule anchor. */
+/* Persisted last-handled markers + one-shot HTTP OTA server defer deadline.
+ * Compatible with older NVS blobs (capture_handled_at + flush_handled_at only):
+ * shorter reads leave the trailing OTA fields cleanly zeroed. */
 typedef struct {
     uint32_t magic;
     uint64_t capture_handled_at;
     uint64_t flush_handled_at;
+    uint64_t ota_handled_at;
+    uint64_t ota_defer_due_at;
 } wake_state_nvs_t;
 
 static aicam_bool_t  s_state_loaded = AICAM_FALSE;
 static aicam_bool_t  s_state_dirty  = AICAM_FALSE;
 static wake_state_nvs_t s_state = { .magic = WAKE_STATE_MAGIC };
+
+static TX_MUTEX s_wake_mtx_cb __attribute__((aligned(8)));
+static const osMutexAttr_t s_wake_mtx_attr = {
+    .name      = "wake_sched",
+    .attr_bits = osMutexRecursive,
+    .cb_mem    = &s_wake_mtx_cb,
+    .cb_size   = sizeof(s_wake_mtx_cb),
+};
+static osMutexId_t s_wake_mtx = NULL;
+
+static void wake_lock(void)
+{
+    if (s_wake_mtx == NULL && osKernelGetState() == osKernelRunning) {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (s_wake_mtx == NULL) {
+            /* Safe: tx_mutex_create with static cb_mem does not allocate or block. */
+            s_wake_mtx = osMutexNew(&s_wake_mtx_attr);
+        }
+        if (!primask) __enable_irq();
+    }
+    if (s_wake_mtx) {
+        (void)osMutexAcquire(s_wake_mtx, osWaitForever);
+    }
+}
+
+static void wake_unlock(void)
+{
+    if (s_wake_mtx) {
+        (void)osMutexRelease(s_wake_mtx);
+    }
+}
 
 static void load_state_if_needed(void)
 {
@@ -43,9 +82,8 @@ static void load_state_if_needed(void)
     if (ret > 0 && tmp.magic == WAKE_STATE_MAGIC) {
         s_state = tmp;
     } else {
+        memset(&s_state, 0, sizeof(s_state));
         s_state.magic = WAKE_STATE_MAGIC;
-        s_state.capture_handled_at = 0;
-        s_state.flush_handled_at = 0;
     }
     s_state_loaded = AICAM_TRUE;
 }
@@ -67,6 +105,7 @@ static uint64_t get_handled_at(wake_duty_t duty)
     switch (duty) {
     case WAKE_DUTY_CAPTURE:      return s_state.capture_handled_at;
     case WAKE_DUTY_UPLOAD_FLUSH: return s_state.flush_handled_at;
+    case WAKE_DUTY_OTA_CHECK:    return s_state.ota_handled_at;
     default:                     return 0;
     }
 }
@@ -75,9 +114,9 @@ static uint64_t get_handled_at(wake_duty_t duty)
  * ever made at points <= window end. A marker ahead of the clock can only
  * come from a backward clock step (the marker stayed on the old scale) or a
  * corrupted write — left alone it suppresses every event until wall time
- * passes it, silently killing both schedules (mark_handled never moves
- * backwards to self-heal). Detect and clear it here; every lookup funnels
- * through this, so the poison cannot outlive one query. */
+ * passes it, silently killing schedules (mark_handled never moves backwards
+ * to self-heal). Detect and clear it here; every lookup funnels through this,
+ * so the poison cannot outlive one query. */
 static uint64_t healed_handled_at(wake_duty_t duty, uint64_t window_end_unix_sec)
 {
     uint64_t m = get_handled_at(duty);
@@ -86,6 +125,7 @@ static uint64_t healed_handled_at(wake_duty_t duty, uint64_t window_end_unix_sec
     load_state_if_needed();
     if (duty == WAKE_DUTY_CAPTURE)      s_state.capture_handled_at = 0;
     if (duty == WAKE_DUTY_UPLOAD_FLUSH) s_state.flush_handled_at = 0;
+    if (duty == WAKE_DUTY_OTA_CHECK)    s_state.ota_handled_at = 0;
     LOG_CORE_WARN("wake_scheduler: duty %d marker %lu ahead of clock - cleared",
                   (int)duty, (unsigned long)m);
     persist_state();
@@ -455,10 +495,122 @@ static int collect_upload_in_range(uint64_t from_unix_sec, uint64_t to_unix_sec,
     return n;
 }
 
+/* ==================== HTTP OTA (http_ota_config) next/due ==================== */
+
+static uint32_t ota_jitter_offset(uint32_t jitter_sec)
+{
+    if (jitter_sec == 0) return 0;
+
+    const char *seed = "NE302";
+    device_info_config_t info;
+    memset(&info, 0, sizeof(info));
+    if (json_config_get_device_info_config(&info) == AICAM_OK) {
+        if (info.serial_number[0] != '\0' && strcmp(info.serial_number, "SN202500001") != 0) {
+            seed = info.serial_number;
+        } else if (info.mac_address[0] != '\0' && strcmp(info.mac_address, "00:00:00:00:00:00") != 0) {
+            seed = info.mac_address;
+        }
+    }
+
+    /* Deterministic FNV-1a 32-bit hash */
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)seed; *p; p++) {
+        h ^= (uint32_t)(*p);
+        h *= 16777619u;
+    }
+    return h % jitter_sec;
+}
+
+static aicam_bool_t ota_node_fires_on_weekday(const http_ota_config_t *cfg,
+                                              uint8_t idx, int wd)
+{
+    if (!cfg || idx >= cfg->time_node_count || idx >= HTTP_OTA_MAX_TIME_NODES) {
+        return AICAM_FALSE;
+    }
+    uint8_t sel = cfg->weekdays[idx];
+    if (sel == 0) return AICAM_TRUE;
+    return (wd == (int)(sel - 1)) ? AICAM_TRUE : AICAM_FALSE;
+}
+
+static uint64_t compute_next_ota_regular(uint64_t now_unix_sec,
+                                         const http_ota_config_t *cfg,
+                                         uint64_t handled_cutoff)
+{
+    if (!cfg || !cfg->enable || cfg->url[0] == '\0' || cfg->time_node_count == 0) {
+        return 0;
+    }
+
+    RTC_TIME_S now_rtc = rtc_get_time();
+    uint64_t now_ts = rtc_get_timeStamp();
+    if (now_ts == 0) return 0;
+
+    uint32_t now_sec = now_rtc.hour * 3600u + now_rtc.minute * 60u + now_rtc.second;
+    uint64_t midnight_ts = (now_ts > now_sec) ? (now_ts - now_sec) : 0;
+    uint32_t jitter_off = ota_jitter_offset(cfg->jitter_sec);
+    int wd_today = weekday_idx_of(midnight_ts);
+
+    uint64_t best = 0;
+    /* Start at d = -1 to cover yesterday's late-night node shifted past midnight by jitter. */
+    for (int d = -1; d <= 7; d++) {
+        if (d < 0 && midnight_ts < 86400u) continue;
+        int wd = (wd_today + d + 7) % 7;
+        uint64_t day_mid = (d < 0)
+            ? (midnight_ts - 86400u)
+            : (midnight_ts + (uint64_t)d * 86400u);
+
+        for (uint8_t i = 0; i < cfg->time_node_count && i < HTTP_OTA_MAX_TIME_NODES; i++) {
+            if (!ota_node_fires_on_weekday(cfg, i, wd)) continue;
+            uint64_t t = day_mid + (uint64_t)cfg->time_nodes[i] + (uint64_t)jitter_off;
+            if (t <= now_unix_sec) continue;
+            if (handled_cutoff > 0 && t <= handled_cutoff) continue;
+            if (best == 0 || t < best) {
+                best = t;
+            }
+        }
+    }
+    return best;
+}
+
+static int collect_ota_regular_in_range(const http_ota_config_t *cfg,
+                                        uint64_t from_unix_sec, uint64_t to_unix_sec,
+                                        uint64_t *out_times, int max)
+{
+    if (!cfg || max <= 0 || from_unix_sec > to_unix_sec) return 0;
+    if (!cfg->enable || cfg->url[0] == '\0' || cfg->time_node_count == 0) return 0;
+
+    RTC_TIME_S now_rtc = rtc_get_time();
+    uint64_t now_ts = rtc_get_timeStamp();
+    if (now_ts == 0) return 0;
+
+    uint32_t now_sec = now_rtc.hour * 3600u + now_rtc.minute * 60u + now_rtc.second;
+    uint64_t midnight_ts = (now_ts > now_sec) ? (now_ts - now_sec) : 0;
+    uint32_t jitter_off = ota_jitter_offset(cfg->jitter_sec);
+    int wd_today = weekday_idx_of(midnight_ts);
+
+    int n = 0;
+    for (int d = -1; d <= 1 && n < max; d++) {
+        if (d < 0 && midnight_ts < 86400u) continue;
+        int wd = (wd_today + d + 7) % 7;
+        uint64_t day_mid = (d < 0)
+            ? (midnight_ts - 86400u)
+            : (midnight_ts + (uint64_t)d * 86400u);
+
+        for (uint8_t i = 0; i < cfg->time_node_count && i < HTTP_OTA_MAX_TIME_NODES && n < max; i++) {
+            if (!ota_node_fires_on_weekday(cfg, i, wd)) continue;
+            uint64_t t = day_mid + (uint64_t)cfg->time_nodes[i] + (uint64_t)jitter_off;
+            if (t >= from_unix_sec && t <= to_unix_sec) {
+                out_times[n++] = t;
+            }
+        }
+    }
+    return n;
+}
+
 /* ==================== Public API ==================== */
 
 uint64_t wake_scheduler_next_flush(uint64_t now_unix_sec)
 {
+    wake_lock();
     uint64_t t = compute_next_upload_flush(now_unix_sec);
     if (t > 0) {
         /* Heal reference = now + tolerance: markers are made at due nodes
@@ -476,28 +628,162 @@ uint64_t wake_scheduler_next_flush(uint64_t now_unix_sec)
          * nodes strictly after now, so once this node's time passes, the next
          * one is returned automatically). */
         if (handled > 0 && t <= handled) {
-            return 0;
+            t = 0;
         }
     }
+    wake_unlock();
     return t;
 }
 
-uint64_t wake_scheduler_next_event(uint64_t now_unix_sec, uint32_t horizon_sec, wake_event_t *out)
+uint64_t wake_scheduler_next_ota_check(uint64_t now_unix_sec)
+{
+    http_ota_config_t cfg;
+    if (json_config_get_http_ota_config(&cfg) != AICAM_OK) return 0;
+    if (!cfg.enable || cfg.url[0] == '\0') return 0;
+
+    wake_lock();
+    load_state_if_needed();
+    /* Piggyback may legitimately mark a regular node up to piggyback_window_sec
+     * ahead of now, so include piggyback_window_sec in the heal ceiling. */
+    uint64_t heal_end = now_unix_sec + WAKE_TOLERANCE_SEC + (uint64_t)cfg.piggyback_window_sec;
+    uint64_t handled = healed_handled_at(WAKE_DUTY_OTA_CHECK, heal_end);
+
+    uint64_t t_reg = compute_next_ota_regular(now_unix_sec, &cfg, handled);
+    uint64_t t_def = s_state.ota_defer_due_at;
+    if (t_def > 0) {
+        if (t_def > now_unix_sec + WAKE_SCHED_HORIZON_MAX_SEC) {
+            /* Backward clock step or corrupt defer > 7d ahead — heal it. */
+            LOG_CORE_WARN("wake_scheduler: ota_defer %lu > 7d ahead of clock - cleared",
+                          (unsigned long)t_def);
+            s_state.ota_defer_due_at = 0;
+            persist_state();
+            t_def = 0;
+        } else if (now_unix_sec > t_def + WAKE_OTA_DEFER_STALE_SEC) {
+            s_state.ota_defer_due_at = 0;
+            persist_state();
+            t_def = 0;
+        } else if (t_def <= now_unix_sec) {
+            /* Overdue defer not yet consumed: wake promptly rather than losing it. */
+            t_def = now_unix_sec + 5u;
+        }
+    }
+    wake_unlock();
+
+    if (t_def > 0 && (t_reg == 0 || t_def < t_reg)) {
+        return t_def;
+    }
+    return t_reg;
+}
+
+uint64_t wake_scheduler_next_regular_ota_node(uint64_t now_unix_sec)
+{
+    http_ota_config_t cfg;
+    if (json_config_get_http_ota_config(&cfg) != AICAM_OK) return 0;
+    if (!cfg.enable || cfg.url[0] == '\0') return 0;
+
+    wake_lock();
+    load_state_if_needed();
+    /* Active server defer blocks early piggyback checks. */
+    if (s_state.ota_defer_due_at > now_unix_sec &&
+        s_state.ota_defer_due_at <= now_unix_sec + WAKE_SCHED_HORIZON_MAX_SEC) {
+        wake_unlock();
+        return 0;
+    }
+
+    uint64_t heal_end = now_unix_sec + WAKE_TOLERANCE_SEC + (uint64_t)cfg.piggyback_window_sec;
+    uint64_t handled = healed_handled_at(WAKE_DUTY_OTA_CHECK, heal_end);
+    uint64_t res = compute_next_ota_regular(now_unix_sec, &cfg, handled);
+    wake_unlock();
+    return res;
+}
+
+void wake_scheduler_set_ota_defer(uint64_t due_unix_sec)
+{
+    wake_lock();
+    load_state_if_needed();
+    s_state.ota_defer_due_at = due_unix_sec;
+    persist_state();
+    s_state_dirty = AICAM_FALSE;
+    wake_unlock();
+    LOG_CORE_INFO("wake_scheduler: ota_defer_due_at=%lu", (unsigned long)due_unix_sec);
+}
+
+uint64_t wake_scheduler_get_ota_defer(void)
+{
+    wake_lock();
+    load_state_if_needed();
+    uint64_t due = s_state.ota_defer_due_at;
+    wake_unlock();
+    return due;
+}
+
+void wake_scheduler_clear_ota_state(void)
+{
+    wake_lock();
+    load_state_if_needed();
+    aicam_bool_t cleared = AICAM_FALSE;
+    if (s_state.ota_handled_at != 0 || s_state.ota_defer_due_at != 0) {
+        s_state.ota_handled_at = 0;
+        s_state.ota_defer_due_at = 0;
+        persist_state();
+        s_state_dirty = AICAM_FALSE;
+        cleared = AICAM_TRUE;
+    }
+    wake_unlock();
+    if (cleared) {
+        LOG_CORE_INFO("wake_scheduler: cleared HTTP OTA handled/defer state");
+    }
+}
+
+void wake_scheduler_claim_ota_event(const wake_event_t *ev)
+{
+    if (!ev || ev->duty != WAKE_DUTY_OTA_CHECK) return;
+    wake_lock();
+    load_state_if_needed();
+    aicam_bool_t changed = AICAM_FALSE;
+    if (ev->flags & WAKE_EVENT_FLAG_OTA_DEFER) {
+        if (s_state.ota_defer_due_at != 0) {
+            s_state.ota_defer_due_at = 0;
+            changed = AICAM_TRUE;
+        }
+    }
+    if (ev->flags & WAKE_EVENT_FLAG_OTA_REGULAR) {
+        if (ev->due_unix_sec > s_state.ota_handled_at) {
+            s_state.ota_handled_at = ev->due_unix_sec;
+            changed = AICAM_TRUE;
+        }
+    }
+    if (changed) {
+        persist_state();
+        s_state_dirty = AICAM_FALSE;
+    }
+    wake_unlock();
+}
+
+static uint64_t wake_scheduler_next_internal(uint64_t now_unix_sec,
+                                             uint32_t horizon_sec,
+                                             aicam_bool_t include_ota,
+                                             wake_event_t *out)
 {
     if (horizon_sec == 0 || horizon_sec > WAKE_SCHED_HORIZON_MAX_SEC) {
         horizon_sec = WAKE_SCHED_HORIZON_MAX_SEC;
     }
     uint64_t horizon_end = now_unix_sec + horizon_sec;
 
+    wake_lock();
     uint64_t t_cap   = compute_next_capture(now_unix_sec);
     uint64_t t_flush = compute_next_upload_flush(now_unix_sec);
+    uint64_t t_ota   = include_ota ? wake_scheduler_next_ota_check(now_unix_sec) : 0;
+    wake_unlock();
 
     /* drop events past horizon */
     if (t_cap   > horizon_end) t_cap   = 0;
     if (t_flush > horizon_end) t_flush = 0;
+    if (t_ota   > horizon_end) t_ota   = 0;
     /* drop events not strictly in the future */
     if (t_cap   != 0 && t_cap   <= now_unix_sec) t_cap   = 0;
     if (t_flush != 0 && t_flush <= now_unix_sec) t_flush = 0;
+    if (t_ota   != 0 && t_ota   <= now_unix_sec) t_ota   = 0;
 
     uint64_t earliest = 0;
     wake_duty_t duty = WAKE_DUTY_MAX;
@@ -510,12 +796,29 @@ uint64_t wake_scheduler_next_event(uint64_t now_unix_sec, uint32_t horizon_sec, 
         earliest = t_flush;
         duty = WAKE_DUTY_UPLOAD_FLUSH;
     }
+    if (t_ota != 0 && (earliest == 0 || t_ota < earliest)) {
+        earliest = t_ota;
+        duty = WAKE_DUTY_OTA_CHECK;
+    }
 
     if (out) {
         out->duty = duty;
         out->due_unix_sec = earliest;
+        out->flags = 0;
     }
     return earliest;
+}
+
+uint64_t wake_scheduler_next_event(uint64_t now_unix_sec, uint32_t horizon_sec, wake_event_t *out)
+{
+    return wake_scheduler_next_internal(now_unix_sec, horizon_sec, AICAM_TRUE, out);
+}
+
+uint64_t wake_scheduler_next_capture_or_upload(uint64_t now_unix_sec,
+                                               uint32_t horizon_sec,
+                                               wake_event_t *out)
+{
+    return wake_scheduler_next_internal(now_unix_sec, horizon_sec, AICAM_FALSE, out);
 }
 
 uint64_t wake_scheduler_next_capture(uint64_t now_unix_sec)
@@ -525,19 +828,21 @@ uint64_t wake_scheduler_next_capture(uint64_t now_unix_sec)
      * ABSOLUTE nodes) — feeds the GET next_capture_at readout (sleep
      * arming uses wake_scheduler_next_event / the cyc-based
      * compute_next_capture instead). */
+    wake_lock();
     uint64_t t = 0;
+    uint64_t ret = 0;
     if (collect_capture_in_range(now_unix_sec,
                                  now_unix_sec + WAKE_SCHED_HORIZON_MAX_SEC,
                                  &t, 1) > 0) {
         /* Marker ahead of the clock (backward-step edge): the "next" point
          * is already handled — don't re-anchor the job into the past. */
-        if (t <= healed_handled_at(WAKE_DUTY_CAPTURE,
-                                   now_unix_sec + WAKE_SCHED_HORIZON_MAX_SEC)) {
-            return 0;
+        if (t > healed_handled_at(WAKE_DUTY_CAPTURE,
+                                  now_unix_sec + WAKE_SCHED_HORIZON_MAX_SEC)) {
+            ret = t;
         }
-        return t;
     }
-    return 0;
+    wake_unlock();
+    return ret;
 }
 
 int wake_scheduler_due_events(uint64_t now_unix_sec,
@@ -547,30 +852,24 @@ int wake_scheduler_due_events(uint64_t now_unix_sec,
     if (!out_events || max_events <= 0) return 0;
     if (from_unix_sec > to_unix_sec) return 0;
 
+    wake_lock();
     uint64_t cap_handled = healed_handled_at(WAKE_DUTY_CAPTURE, to_unix_sec);
     uint64_t flu_handled = healed_handled_at(WAKE_DUTY_UPLOAD_FLUSH, to_unix_sec);
 
-    /* One event PER DUTY (the header contract): every consumer only needs to
-     * know whether a duty falls in the window plus one timestamp to mark
-     * handled. Emitting every lattice point starves the second duty once the
-     * first fills the caller's small buffer — e.g. a 1-minute capture
-     * interval keeps >=2 capture events inside the ±60s poll window, the
-     * WAKE_DUTY_MAX-sized buffer filled with capture events alone, and the
-     * flush event was silently dropped: scheduled upload never fired in
-     * full-speed mode.
-     *
-     * Within the window prefer the LATEST node that has already ARRIVED
-     * (node <= now) and fall back to the latest future node only when
-     * nothing arrived is pending. Taking the plain latest claimed the
-     * NEXT node at every wake (mark_handled is a monotonic maximum), so a
-     * burst of absolute nodes spaced inside the tolerance window lost its
-     * tail: 14:29/14:30/14:31 captures + a 14:30 flush produced exactly two
-     * photos — the 14:31 alarm woke, found every node <= the marker taken by
-     * the 14:30 wake, and slept without capturing. The fallback preserves
-     * the early-wake semantics (U0/RTC wake up to WAKE_TOLERANCE_SEC ahead
-     * of the node still fires it instead of sleeping out the remainder). */
+    http_ota_config_t ota_cfg;
+    aicam_bool_t ota_enabled =
+        (json_config_get_http_ota_config(&ota_cfg) == AICAM_OK &&
+         ota_cfg.enable && ota_cfg.url[0] != '\0') ? AICAM_TRUE : AICAM_FALSE;
+    uint64_t ota_handled = 0;
+    if (ota_enabled) {
+        ota_handled = healed_handled_at(WAKE_DUTY_OTA_CHECK,
+                                        to_unix_sec + (uint64_t)ota_cfg.piggyback_window_sec);
+    }
+
     uint64_t cap_due = 0, cap_fut = 0;
     uint64_t flu_due = 0, flu_fut = 0;
+    uint64_t ota_reg_due = 0, ota_reg_fut = 0;
+    uint64_t ota_def_due = 0;
 
     uint64_t cap_times[8];
     int n_cap = collect_capture_in_range(from_unix_sec, to_unix_sec, cap_times, 8);
@@ -590,38 +889,98 @@ int wake_scheduler_due_events(uint64_t now_unix_sec,
     }
     if (flu_due == 0) flu_due = flu_fut;
 
+    if (ota_enabled) {
+        uint64_t ota_times[8];
+        int n_ota = collect_ota_regular_in_range(&ota_cfg, from_unix_sec, to_unix_sec, ota_times, 8);
+        for (int i = 0; i < n_ota; i++) {
+            if (ota_times[i] <= ota_handled) continue;
+            if (ota_times[i] > ota_reg_fut) ota_reg_fut = ota_times[i];
+            if (ota_times[i] <= now_unix_sec && ota_times[i] > ota_reg_due) ota_reg_due = ota_times[i];
+        }
+        if (ota_reg_due == 0) ota_reg_due = ota_reg_fut;
+
+        /* One-shot server defer deadline: uses a tight +5s forward tolerance
+         * (NOT +60s) so intermediate captures cannot pull a deferred retry
+         * early, while still firing immediately if overdue (up to 24h). */
+        load_state_if_needed();
+        uint64_t t_def = s_state.ota_defer_due_at;
+        if (t_def > 0) {
+            if (now_unix_sec > t_def + WAKE_OTA_DEFER_STALE_SEC) {
+                s_state.ota_defer_due_at = 0;
+                persist_state();
+            } else if (t_def <= now_unix_sec + WAKE_OTA_DEFER_EARLY_TOL_SEC &&
+                       t_def <= to_unix_sec) {
+                ota_def_due = t_def;
+            }
+        }
+    }
+
     int n = 0;
     if (cap_due != 0 && n < max_events) {
         out_events[n].duty = WAKE_DUTY_CAPTURE;
         out_events[n].due_unix_sec = cap_due;
+        out_events[n].flags = 0;
         n++;
     }
     if (flu_due != 0 && n < max_events) {
         out_events[n].duty = WAKE_DUTY_UPLOAD_FLUSH;
         out_events[n].due_unix_sec = flu_due;
+        out_events[n].flags = 0;
+        n++;
+    }
+    if ((ota_reg_due != 0 || ota_def_due != 0) && n < max_events) {
+        uint8_t flags = 0;
+        uint64_t chosen = 0;
+        if (ota_def_due != 0 && (ota_reg_due == 0 || ota_reg_due > now_unix_sec)) {
+            /* Defer is ready now while any regular node is still in the future:
+             * emit only the defer so we don't prematurely mark a future regular node. */
+            flags = WAKE_EVENT_FLAG_OTA_DEFER;
+            chosen = ota_def_due;
+        } else {
+            if (ota_reg_due != 0) {
+                flags |= WAKE_EVENT_FLAG_OTA_REGULAR;
+                chosen = ota_reg_due;
+            }
+            if (ota_def_due != 0) {
+                flags |= WAKE_EVENT_FLAG_OTA_DEFER;
+                if (chosen == 0) chosen = ota_def_due;
+            }
+        }
+        out_events[n].duty = WAKE_DUTY_OTA_CHECK;
+        out_events[n].due_unix_sec = chosen;
+        out_events[n].flags = flags;
         n++;
     }
 
     /* Verdict line for field diagnosis: which points were judged due, and
      * the dedup markers they were judged against. */
-    LOG_CORE_INFO("wake_due: cap=%lu(%lu) flu=%lu(%lu) cap_handled=%lu flu_handled=%lu",
+    LOG_CORE_INFO("wake_due: cap=%lu(%lu) flu=%lu(%lu) ota_reg=%lu ota_def=%lu cap_h=%lu flu_h=%lu ota_h=%lu",
                   (unsigned long)cap_due,
                   (unsigned long)((cap_due != 0) ? (cap_due % 86400u) : 0),
                   (unsigned long)flu_due,
                   (unsigned long)((flu_due != 0) ? (flu_due % 86400u) : 0),
+                  (unsigned long)ota_reg_due,
+                  (unsigned long)ota_def_due,
                   (unsigned long)cap_handled,
-                  (unsigned long)flu_handled);
-    /* keep output sorted by due time (n <= 2) */
-    if (n == 2 && out_events[0].due_unix_sec > out_events[1].due_unix_sec) {
-        wake_event_t tmp = out_events[0];
-        out_events[0] = out_events[1];
-        out_events[1] = tmp;
+                  (unsigned long)flu_handled,
+                  (unsigned long)ota_handled);
+    /* Insertion sort by due_unix_sec (n <= WAKE_DUTY_MAX) */
+    for (int i = 1; i < n; i++) {
+        wake_event_t key = out_events[i];
+        int j = i - 1;
+        while (j >= 0 && out_events[j].due_unix_sec > key.due_unix_sec) {
+            out_events[j + 1] = out_events[j];
+            j--;
+        }
+        out_events[j + 1] = key;
     }
+    wake_unlock();
     return n;
 }
 
 void wake_scheduler_mark_handled(wake_duty_t duty, uint64_t at_unix_sec)
 {
+    wake_lock();
     load_state_if_needed();
     switch (duty) {
     case WAKE_DUTY_CAPTURE:
@@ -636,8 +995,17 @@ void wake_scheduler_mark_handled(wake_duty_t duty, uint64_t at_unix_sec)
             s_state_dirty = AICAM_TRUE;
         }
         break;
-    default: return;
+    case WAKE_DUTY_OTA_CHECK:
+        if (at_unix_sec > s_state.ota_handled_at) {
+            s_state.ota_handled_at = at_unix_sec;
+            s_state_dirty = AICAM_TRUE;
+        }
+        break;
+    default:
+        wake_unlock();
+        return;
     }
+    wake_unlock();
     /* NVS write is deferred to wake_scheduler_flush_state(): one wake cycle
      * handles capture + flush, and each persist_state() is an NVS append
      * (30-byte ate + data, eventually a 4K sector erase) — coalesce the two
@@ -651,16 +1019,22 @@ aicam_bool_t wake_scheduler_is_handled(wake_duty_t duty, uint64_t at_unix_sec)
      * backward clock step or corruption — clear it (healed_handled_at
      * persists) instead of letting it suppress this capture. After healing
      * the marker is <= at, so "handled" reduces to equality. */
-    return (healed_handled_at(duty, at_unix_sec) >= at_unix_sec)
-               ? AICAM_TRUE : AICAM_FALSE;
+    wake_lock();
+    aicam_bool_t res = (healed_handled_at(duty, at_unix_sec) >= at_unix_sec)
+                           ? AICAM_TRUE : AICAM_FALSE;
+    wake_unlock();
+    return res;
 }
 
 void wake_scheduler_flush_state(void)
 {
-    if (!s_state_dirty) return;
-    s_state.magic = WAKE_STATE_MAGIC;
-    persist_state();
-    s_state_dirty = AICAM_FALSE;
+    wake_lock();
+    if (s_state_dirty) {
+        s_state.magic = WAKE_STATE_MAGIC;
+        persist_state();
+        s_state_dirty = AICAM_FALSE;
+    }
+    wake_unlock();
 }
 
 void wake_scheduler_invalidate(void)

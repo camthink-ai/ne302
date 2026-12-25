@@ -16,7 +16,7 @@ extern "C" {
 
 /* ==================== Configuration Constants ==================== */
 
-#define SERVICE_MAX_MODULES        16      // maximum number of service modules
+#define SERVICE_MAX_MODULES        20      // maximum number of service modules
 
 /* ==================== Data Structures ==================== */
 

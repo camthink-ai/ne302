@@ -33,6 +33,7 @@
 #include "webhook_service.h"
 #include "upload_coordinator.h"
 #include "remote_cmd.h"
+#include "http_ota_service.h"
 #include "wake_scheduler.h"
 #include "ota_service.h"
 #include "Services/Video/video_stream_hub.h"
@@ -1669,50 +1670,62 @@ aicam_result_t system_controller_register_io_trigger(system_controller_t *contro
 
          aicam_bool_t need_capture = AICAM_FALSE;
          aicam_bool_t need_flush   = AICAM_FALSE;
+         aicam_bool_t need_ota     = AICAM_FALSE;
+         wake_event_t ota_ev       = {0};
          for (int i = 0; i < n; i++) {
              if (evs[i].duty == WAKE_DUTY_CAPTURE)      need_capture = AICAM_TRUE;
              if (evs[i].duty == WAKE_DUTY_UPLOAD_FLUSH) need_flush   = AICAM_TRUE;
-             wake_scheduler_mark_handled(evs[i].duty, evs[i].due_unix_sec);
+             if (evs[i].duty == WAKE_DUTY_OTA_CHECK) {
+                 need_ota = AICAM_TRUE;
+                 ota_ev = evs[i];
+             } else {
+                 wake_scheduler_mark_handled(evs[i].duty, evs[i].due_unix_sec);
+             }
          }
-         /* Verdict line for field diagnosis: a pure flush wake must show
+         /* Verdict line for field diagnosis: a pure flush/OTA wake must show
           * capture=0 - a 1 there means an unsolicited image was taken. */
-         LOG_SVC_INFO("RTC wake verdict: events=%d capture=%d flush=%d flags=0x%lX",
-                      n, (int)need_capture, (int)need_flush,
-                      (unsigned long)wakeup_flag);
-        /* Single NVS write for the whole cycle, before the (potentially
-         * 30s+) drain below so the marks survive a power cut mid-drain. */
-        wake_scheduler_flush_state();
+         LOG_SVC_INFO("RTC wake verdict: events=%d capture=%d flush=%d ota=%d(f=0x%x) flags=0x%lX",
+                      n, (int)need_capture, (int)need_flush, (int)need_ota,
+                      (unsigned)ota_ev.flags, (unsigned long)wakeup_flag);
+         /* Claim OTA event BEFORE running check so a fresh server defer written
+          * during the check is never overwritten by a trailing claim. */
+         if (need_ota) {
+             wake_scheduler_claim_ota_event(&ota_ev);
+         }
+         /* Single NVS write for capture/flush marks before any long drain. */
+         wake_scheduler_flush_state();
 
          if (need_flush) {
              (void)upload_coordinator_kick();
          }
-         /* Capture ONLY when the schedule grid actually has a node in the
-          * window. The old "|| n == 0" fallback captured on any RTC wake
-          * that judged nothing due — which is exactly the SCHEDULED mode's
-          * closed-window period (the U0 timer keeps firing every interval
-          * outside [start, end)) and the grid gaps of normal mode, so
-          * end_time was effectively ignored and off-grid photos appeared.
-          * A truly due node is always judged here (config-driven, not
-          * job-driven), so no capture path is lost by dropping it. */
          if (need_capture) {
              handle_wakeup_event(controller, WAKEUP_SOURCE_RTC);
-             /* When capture + flush coincide (e.g. 3-min interval landing on the
-              * upload node), the kick above is async and would be abandoned when
-              * the device sleeps after the capture. Drain synchronously so the
-              * flush completes before sleep. Timeout scales with the backlog so
-              * a large backlog isn't cut short (the flush self-limits to the same
-              * budget internally). No task_completed here: the capture
-              * completion path reports it itself. */
              if (need_flush) {
                  uint32_t fb = upload_coordinator_get_flush_budget_ms();
                  (void)upload_coordinator_drain(fb > 30000 ? fb + 2000 : 30000);
              }
+             /* Post-reboot confirm & coincident scheduled HTTP OTA run after
+              * capture + flush finish cleanly, before main() enters sleep. */
+             http_ota_service_send_boot_report_sync(30000u);
+             if (need_ota) {
+                 (void)http_ota_service_run_check_sync("scheduled", 30000u);
+             }
+             /* Safety net: if handle_wakeup_event() returned early before
+              * capture_callback called system_service_task_completed(), ensure
+              * an LP RTC wake can never strand the device awake forever. */
+             if (!g_system_service_ctx.task_completed) {
+                 system_service_task_completed();
+             }
          } else {
-             /* Pure flush (or nothing due — e.g. timer wake inside a closed
-              * SCHEDULED window): drain any pending uploads and go back to
-              * sleep; no capture. */
-             uint32_t fb = upload_coordinator_get_flush_budget_ms();
-             (void)upload_coordinator_drain(fb > 30000 ? fb + 2000 : 30000);
+             /* Pure flush / pure OTA / post-OTA confirm wake: no capture. */
+             if (need_flush) {
+                 uint32_t fb = upload_coordinator_get_flush_budget_ms();
+                 (void)upload_coordinator_drain(fb > 30000 ? fb + 2000 : 30000);
+             }
+             http_ota_service_send_boot_report_sync(30000u);
+             if (need_ota) {
+                 (void)http_ota_service_run_check_sync("scheduled", 30000u);
+             }
              system_service_task_completed();
          }
      }
@@ -2266,6 +2279,13 @@ static aicam_result_t prepare_for_sleep(void)
         remote_cmd_allow_submits();
         return AICAM_ERROR_BUSY;
     }
+    /* http_ota: wait for in-flight HTTP OTA & optionally run piggyback check
+     * while STA is already up (skipped if an active server defer exists). */
+    if (http_ota_service_before_sleep() == AICAM_ERROR_TIMEOUT) {
+        LOG_SVC_WARN("Aborting sleep: http_ota still busy");
+        remote_cmd_allow_submits();
+        return AICAM_ERROR_BUSY;
+    }
 
     // Stop BLE provisioning before network teardown / sleep so any active link
     // disconnects cleanly and pending bond writes finish before power-down.
@@ -2334,11 +2354,23 @@ static aicam_result_t prepare_for_sleep(void)
          return result;
      }
      
+    /* Post-OTA LP fast-wake power-cycle: check BEFORE remote-wakeup handoff so
+     * an active remote_trigger cannot keep 3V3/Wi-Fi powered in STOP2 instead
+     * of doing a clean 5s Standby cold-boot into the newly flashed slot. */
+    aicam_bool_t ota_confirm_reboot = http_ota_service_needs_confirm_reboot_wake();
+
     // Configure wakeup sources and power switches
     uint32_t fallback_sleep_sec = 0;
     aicam_bool_t remote_wakeup_ok = AICAM_FALSE;
-    uint32_t wakeup_flags = configure_u0_wakeup_sources(controller, &fallback_sleep_sec, &remote_wakeup_ok);
-    uint32_t switch_bits = configure_u0_power_switches(controller, remote_wakeup_ok);
+    uint32_t wakeup_flags = 0;
+    uint32_t switch_bits = 0;
+    if (ota_confirm_reboot) {
+        wakeup_flags = PWR_WAKEUP_FLAG_RTC_TIMING;
+        switch_bits = 0;
+    } else {
+        wakeup_flags = configure_u0_wakeup_sources(controller, &fallback_sleep_sec, &remote_wakeup_ok);
+        switch_bits = configure_u0_power_switches(controller, remote_wakeup_ok);
+    }
     
     // Determine sleep duration
     uint32_t sleep_sec = sleep_duration_sec;
@@ -2439,32 +2471,32 @@ static aicam_result_t prepare_for_sleep(void)
          }
      }
 
-     /* Flush-only alarm override: the RTC scheduler only has capture timer jobs.
-      * Upload-flush nodes (SCHEDULED mode) live in wake_scheduler. Wake for the
-      * next flush node IF it's earlier than the RTC capture alarm, so flush
-      * nodes between captures aren't missed. Flush nodes are fixed
-      * time-of-day (anchored to midnight), so this does NOT drift (unlike the
-      * old wake_scheduler capture override which used now+interval).
-      *
-      * IMPORTANT: wake_scheduler_next_flush returns UTC, but rtc_earliest
-      * (next_wakeup_a/b) is LOCAL (rtc_get_timeStamp + tz). Convert t_flush
-      * to LOCAL (add tz) so both the comparison and localtime() match the
-      * rtc path — otherwise the flush appears one-timezone earlier and the
-      * override fires when it shouldn't. */
+     /* Flush / HTTP-OTA alarm override: the RTC scheduler only has capture
+      * timer jobs. Upload-flush nodes and HTTP-OTA nodes/defers live in
+      * wake_scheduler. Wake for whichever is earliest if earlier than RTC.
+      * Convert UTC -> LOCAL (add tz) to match next_wakeup_a/b. */
      {
-         uint64_t t_flush = wake_scheduler_next_flush(rtc_get_timeStamp());
-         if (t_flush > 0) {
+         uint64_t now_ts = rtc_get_timeStamp();
+         uint64_t t_flush = wake_scheduler_next_flush(now_ts);
+         uint64_t t_ota   = wake_scheduler_next_ota_check(now_ts);
+         uint64_t t_extra = t_flush;
+         const char *extra_tag = "flush";
+         if (t_ota > 0 && (t_extra == 0 || t_ota < t_extra)) {
+             t_extra = t_ota;
+             extra_tag = "http_ota";
+         }
+         if (t_extra > 0) {
              int32_t tz = rtc_get_timezone();
-             uint64_t t_flush_local = t_flush + (uint64_t)((int64_t)tz * 3600);
+             uint64_t t_extra_local = t_extra + (uint64_t)((int64_t)tz * 3600);
              uint64_t rtc_earliest = next_wakeup_a;
              if (next_wakeup_b > 0 && (rtc_earliest == 0 || next_wakeup_b < rtc_earliest)) {
                  rtc_earliest = next_wakeup_b;
              }
-            LOG_SVC_DEBUG("[WAKE] flush alarm: %lu (local: %lu), RTC earliest: %lu",
-                (unsigned long)t_flush, (unsigned long)t_flush_local,
-                (unsigned long)rtc_earliest);
-             if (rtc_earliest == 0 || t_flush_local < rtc_earliest) {
-                 time_t wake_time = (time_t)t_flush_local;
+             LOG_SVC_DEBUG("[WAKE] %s alarm: %lu (local: %lu), RTC earliest: %lu",
+                 extra_tag, (unsigned long)t_extra, (unsigned long)t_extra_local,
+                 (unsigned long)rtc_earliest);
+             if (rtc_earliest == 0 || t_extra_local < rtc_earliest) {
+                 time_t wake_time = (time_t)t_extra_local;
                  struct tm *tm_info = localtime(&wake_time);
                  if (tm_info) {
                      alarm_a.is_valid = 1;
@@ -2474,21 +2506,42 @@ static aicam_result_t prepare_for_sleep(void)
                      alarm_a.minute = tm_info->tm_min;
                      alarm_a.second = tm_info->tm_sec;
                      wakeup_flags |= PWR_WAKEUP_FLAG_RTC_ALARM_A;
-                     LOG_SVC_INFO("[WAKE] flush alarm override: %02d:%02d:%02d earlier than RTC %lu",
-                                 alarm_a.hour, alarm_a.minute, alarm_a.second,
+                     LOG_SVC_INFO("[WAKE] %s alarm override: %02d:%02d:%02d earlier than RTC %lu",
+                                 extra_tag, alarm_a.hour, alarm_a.minute, alarm_a.second,
                                  (unsigned long)rtc_earliest);
                  }
              }
          }
      }
 
+     /* Post-OTA LP fast-wake power-cycle: cap sleep to 5s so U0 cold-boots
+      * FSBL into the newly written slot and immediately wakes to confirm. */
+     if (ota_confirm_reboot) {
+         sleep_sec = 5u;
+         wakeup_flags = PWR_WAKEUP_FLAG_RTC_TIMING;
+         switch_bits = 0;
+         alarm_a.is_valid = 0;
+         alarm_b.is_valid = 0;
+         LOG_SVC_INFO("[WAKE] HTTP OTA confirm power-cycle: forcing 5s U0 Standby wake");
+     }
+
      LOG_SVC_INFO("Entering sleep mode: wakeup=0x%08lX, power=0x%08lX, duration=%lu",
                   wakeup_flags, switch_bits, sleep_sec);
 
      /* If this session armed a CT-Remote/1 LWT (e.g. live switch from full_speed
-      * to low_power) and we are not handing off to Si91x remote wakeup, send a
-      * clean MQTT DISCONNECT before power-down so LWT never overwrites "sleeping". */
+      * to low_power) and we are not handing off to Si91x remote wakeup, publish
+      * sleeping/sleep_wakeup (safety net for any switch path: Web/BLE/CLI) and
+      * send a clean MQTT DISCONNECT before power-down so LWT never overwrites it. */
      if (!remote_wakeup_ok && mqtt_service_is_connected() && mqtt_service_is_lwt_armed()) {
+         if (controller->power_config.current_mode == POWER_MODE_LOW_POWER) {
+             remote_cmd_publish_presence_mode_change(AICAM_TRUE);
+             uint64_t t_drain = rtc_get_uptime_ms();
+             while (mqtt_service_is_connected() &&
+                    mqtt_service_get_outbox_size() > 0 &&
+                    (rtc_get_uptime_ms() - t_drain) < 1500u) {
+                 osDelay(25);
+             }
+         }
          LOG_SVC_INFO("Disconnecting MQTT cleanly before sleep to suppress LWT");
          (void)mqtt_service_disconnect();
          osDelay(50);
@@ -3391,14 +3444,37 @@ aicam_bool_t system_service_requires_only_essential_services(wakeup_source_type_
      uint32_t duration = g_system_service_ctx.pending_sleep_duration;
      g_system_service_ctx.pending_sleep_duration = 0;
 
+     static uint8_t s_sleep_err_retries = 0;
      aicam_result_t sleep_r = enter_sleep_mode(duration);
-     /* remote_cmd still busy (e.g. mid-OTA): keep pending so the main loop
-      * retries (~100ms). Giving up would leave the device awake forever
-      * until another sleep trigger — same stuck outcome, so keep trying. */
-     if (sleep_r == AICAM_ERROR_BUSY) {
+     if (sleep_r == AICAM_OK) {
+         s_sleep_err_retries = 0;
+     } else if (sleep_r == AICAM_ERROR_BUSY) {
+         /* remote_cmd / http_ota still busy (e.g. mid-OTA): keep pending so
+          * the main loop retries (~100ms). Do not count against hard errors. */
+         s_sleep_err_retries = 0;
          g_system_service_ctx.sleep_pending = true;
          g_system_service_ctx.pending_sleep_duration = duration;
          LOG_SVC_WARN("Sleep deferred (busy); will retry");
+     } else {
+         /* Transient sleep-entry failure (e.g. U0 SPI bridging hiccup -185):
+          * never silently drop sleep_pending in LP mode or the device will
+          * stay awake indefinitely with web/remote_cmd already torn down. */
+         remote_cmd_allow_submits();
+         if (g_system_service_ctx.controller->power_config.current_mode == POWER_MODE_LOW_POWER) {
+             s_sleep_err_retries++;
+             if (s_sleep_err_retries <= 5u) {
+                 g_system_service_ctx.sleep_pending = true;
+                 g_system_service_ctx.pending_sleep_duration = duration;
+                 LOG_SVC_WARN("Sleep entry error (%d) in LP mode; retry %u/5",
+                              (int)sleep_r, (unsigned)s_sleep_err_retries);
+                 osDelay(500);
+             } else {
+                 LOG_SVC_ERROR("Sleep entry failed %u times in LP mode; resetting N6 to avoid battery drain",
+                               (unsigned)s_sleep_err_retries);
+                 osDelay(100);
+                 HAL_NVIC_SystemReset();
+             }
+         }
      }
      return sleep_r;
  }
@@ -3544,9 +3620,13 @@ aicam_result_t system_service_poll_scheduled_flush(void)
 {
     if (!g_system_service_ctx.is_initialized) return AICAM_ERROR_NOT_INITIALIZED;
 
-    /* Re-anchor capture jobs first so both duties run on the clock the
-     * flush-node window below is about to evaluate against. */
+    /* Re-anchor capture jobs first so all duties run on the clock the
+     * schedule window below is about to evaluate against. */
     check_rtc_step_reanchor_timer();
+
+    /* Send any pending post-reboot HTTP OTA boot_confirmed / rolled_back report
+     * once uplink STA is ready (no-op if none pending or already kicked). */
+    http_ota_service_kick_boot_report_async();
 
     uint64_t now = rtc_get_timeStamp();
     wake_event_t evs[WAKE_DUTY_MAX];
@@ -3569,7 +3649,13 @@ aicam_result_t system_service_poll_scheduled_flush(void)
                 uint32_t fb = upload_coordinator_get_flush_budget_ms();
                 (void)upload_coordinator_drain(fb > 30000 ? fb + 2000 : 30000);
             }
-            return AICAM_OK;
+        } else if (evs[i].duty == WAKE_DUTY_OTA_CHECK
+                   && evs[i].due_unix_sec <= now) {
+            LOG_SVC_INFO("[WAKE] scheduled HTTP OTA due (awake poll) at=%lu flags=0x%x",
+                         (unsigned long)evs[i].due_unix_sec, (unsigned)evs[i].flags);
+            if (http_ota_service_trigger_check_async("scheduled") == AICAM_OK) {
+                wake_scheduler_claim_ota_event(&evs[i]);
+            }
         }
     }
     return AICAM_OK;

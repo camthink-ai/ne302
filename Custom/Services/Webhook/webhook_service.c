@@ -21,6 +21,7 @@
 #include "communication_service.h"
 #include "service_init.h"
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -692,7 +693,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
         "\r\n--%s--\r\n", WEBHOOK_BOUNDARY);
 
     /* Determine if HTTPS */
-    aicam_bool_t use_https = (strncmp(cfg.url, "https://", 8) == 0);
+    aicam_bool_t use_https = (strncasecmp(cfg.url, "https://", 8) == 0);
 
     /* Build TLS config */
     network_tls_config_t tls_config;

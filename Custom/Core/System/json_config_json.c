@@ -557,6 +557,7 @@ static void parse_network_service(cJSON *json, network_service_config_t *cfg)
             json_get_uint32(halow, "security", &cfg->halow_security);
             json_get_string(halow, "country_code", cfg->halow_country_code, sizeof(cfg->halow_country_code));
             json_get_string(halow, "bssid", cfg->halow_bssid, sizeof(cfg->halow_bssid));
+            temp = cfg->halow_ip_mode;
             json_get_uint32(halow, "ip_mode", &temp);
             cfg->halow_ip_mode = temp;
 
@@ -579,6 +580,7 @@ static void parse_network_service(cJSON *json, network_service_config_t *cfg)
                 }
             }
 
+            temp = cfg->halow_tx_power_dbm;
             json_get_uint32(halow, "tx_power_dbm", &temp);
             cfg->halow_tx_power_dbm = (uint16_t)temp;
             json_get_uint32(halow, "scan_dwell_ms", &cfg->halow_scan_dwell_ms);
@@ -617,6 +619,7 @@ static void json_save_cert_data(cJSON *obj, const char *key, const char *cert_pa
     if (fd == NULL)
     {
         LOG_CORE_ERROR("Failed to open cert file: %s", key);
+        buffer_free(cert_data);
         return;
     }
     disk_file_fwrite(FS_FLASH, fd, cert_data, cert_len);
@@ -741,6 +744,8 @@ static void parse_mqtt_service(cJSON *json, mqtt_service_config_t *cfg)
 
     json_get_bool(json, "auto_subscribe_receive", &cfg->auto_subscribe_receive);
     json_get_bool(json, "remote_cmd_enable", &cfg->remote_cmd_enable);
+    json_get_bool(json, "remote_ota_enable", &cfg->remote_ota_enable);
+    json_get_bool(json, "presence_enable", &cfg->presence_enable);
     json_get_uint32(json, "remote_cmd_listen_ms", &cfg->remote_cmd_listen_ms);
     if (cfg->remote_cmd_listen_ms > 15000u) {
         cfg->remote_cmd_listen_ms = 15000u;
@@ -997,6 +1002,93 @@ static void parse_video_stream_config(cJSON *json, video_stream_param_t *cfg)
 
     json_get_uint32(json, "bitrate_kbps", &cfg->bitrate_kbps);
     json_get_uint8(json, "gop_sec", &cfg->gop_sec);
+}
+
+static void parse_http_ota_config(cJSON *json, http_ota_config_t *cfg)
+{
+    json_get_uint32(json, "version", &cfg->version);
+    json_get_bool(json, "enable", &cfg->enable);
+    json_get_string(json, "url", cfg->url, sizeof(cfg->url));
+    json_get_string(json, "auth_type", cfg->auth_type, sizeof(cfg->auth_type));
+    json_get_string(json, "secret", cfg->secret, sizeof(cfg->secret));
+    json_get_string(json, "channel", cfg->channel, sizeof(cfg->channel));
+
+    aicam_bool_t has_cnt = AICAM_FALSE;
+    cJSON *cnt_j = cJSON_GetObjectItem(json, "time_node_count");
+    if (cJSON_IsNumber(cnt_j)) {
+        has_cnt = AICAM_TRUE;
+        int v = cnt_j->valueint;
+        if (v < 0) v = 0;
+        if (v > (int)HTTP_OTA_MAX_TIME_NODES) v = (int)HTTP_OTA_MAX_TIME_NODES;
+        cfg->time_node_count = (uint8_t)v;
+    }
+
+    cJSON *nodes = cJSON_GetObjectItem(json, "time_nodes");
+    if (cJSON_IsArray(nodes)) {
+        int arr_n = cJSON_GetArraySize(nodes);
+        if (arr_n > (int)HTTP_OTA_MAX_TIME_NODES) arr_n = (int)HTTP_OTA_MAX_TIME_NODES;
+        memset(cfg->time_nodes, 0, sizeof(cfg->time_nodes));
+        for (int i = 0; i < arr_n; i++) {
+            cJSON *el = cJSON_GetArrayItem(nodes, i);
+            if (cJSON_IsNumber(el) && el->valuedouble >= 0) {
+                uint32_t sec = (uint32_t)el->valuedouble;
+                cfg->time_nodes[i] = sec % 86400u;
+            }
+        }
+        if (!has_cnt) {
+            cfg->time_node_count = (uint8_t)arr_n;
+        } else if (cfg->time_node_count > (uint8_t)arr_n) {
+            cfg->time_node_count = (uint8_t)arr_n;
+        }
+    }
+
+    cJSON *wdays = cJSON_GetObjectItem(json, "weekdays");
+    if (cJSON_IsArray(wdays)) {
+        int arr_w = cJSON_GetArraySize(wdays);
+        if (arr_w > (int)HTTP_OTA_MAX_TIME_NODES) arr_w = (int)HTTP_OTA_MAX_TIME_NODES;
+        memset(cfg->weekdays, 0, sizeof(cfg->weekdays));
+        for (int i = 0; i < arr_w; i++) {
+            cJSON *el = cJSON_GetArrayItem(wdays, i);
+            if (cJSON_IsNumber(el) && el->valueint >= 0 && el->valueint <= 7) {
+                cfg->weekdays[i] = (uint8_t)el->valueint;
+            } else {
+                cfg->weekdays[i] = 0u;
+            }
+        }
+    }
+
+    for (uint8_t i = cfg->time_node_count; i < HTTP_OTA_MAX_TIME_NODES; i++) {
+        cfg->time_nodes[i] = 0u;
+        cfg->weekdays[i] = 0u;
+    }
+
+    cJSON *jit_j = cJSON_GetObjectItem(json, "jitter_sec");
+    if (cJSON_IsNumber(jit_j)) {
+        double v = jit_j->valuedouble;
+        if (v < 0) v = 0;
+        if (v > 86400.0) v = 86400.0;
+        cfg->jitter_sec = (uint32_t)v;
+    }
+
+    cJSON *pb_j = cJSON_GetObjectItem(json, "piggyback_window_sec");
+    if (cJSON_IsNumber(pb_j)) {
+        double v = pb_j->valuedouble;
+        if (v < 0) v = 0;
+        if (v > 86400.0) v = 86400.0;
+        cfg->piggyback_window_sec = (uint32_t)v;
+    }
+
+    cJSON *bat_j = cJSON_GetObjectItem(json, "min_battery_pct");
+    if (cJSON_IsNumber(bat_j)) {
+        int v = bat_j->valueint;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        cfg->min_battery_pct = (uint8_t)v;
+    }
+
+    json_get_bool(json, "power_only", &cfg->power_only);
+
+    json_config_http_ota_normalize(cfg);
 }
 
 /* ==================== JSON Serialization Helpers (static) ==================== */
@@ -1498,6 +1590,8 @@ static cJSON *serialize_mqtt_service(const mqtt_service_config_t *cfg)
 
     cJSON_AddBoolToObject(json, "auto_subscribe_receive", cfg->auto_subscribe_receive);
     cJSON_AddBoolToObject(json, "remote_cmd_enable", cfg->remote_cmd_enable);
+    cJSON_AddBoolToObject(json, "remote_ota_enable", cfg->remote_ota_enable);
+    cJSON_AddBoolToObject(json, "presence_enable", cfg->presence_enable);
     cJSON_AddNumberToObject(json, "remote_cmd_listen_ms", cfg->remote_cmd_listen_ms);
     cJSON_AddBoolToObject(json, "chunk_enable", cfg->chunk_enable);
     cJSON_AddNumberToObject(json, "chunk_threshold", cfg->chunk_threshold);
@@ -1648,6 +1742,35 @@ static cJSON *serialize_video_stream_config(const video_stream_param_t *cfg)
     return json;
 }
 
+static cJSON *serialize_http_ota_config(const http_ota_config_t *cfg)
+{
+    cJSON *json = cJSON_CreateObject();
+    cJSON_AddNumberToObject(json, "version", cfg->version);
+    cJSON_AddBoolToObject(json, "enable", cfg->enable);
+    cJSON_AddStringToObject(json, "url", cfg->url);
+    cJSON_AddStringToObject(json, "auth_type", cfg->auth_type);
+    cJSON_AddStringToObject(json, "secret", cfg->secret);
+    cJSON_AddStringToObject(json, "channel", cfg->channel);
+    cJSON_AddNumberToObject(json, "time_node_count", cfg->time_node_count);
+
+    cJSON *nodes = cJSON_CreateArray();
+    cJSON *wdays = cJSON_CreateArray();
+    uint8_t cnt = cfg->time_node_count;
+    if (cnt > HTTP_OTA_MAX_TIME_NODES) cnt = HTTP_OTA_MAX_TIME_NODES;
+    for (uint8_t i = 0; i < cnt; i++) {
+        cJSON_AddItemToArray(nodes, cJSON_CreateNumber(cfg->time_nodes[i]));
+        cJSON_AddItemToArray(wdays, cJSON_CreateNumber(cfg->weekdays[i]));
+    }
+    cJSON_AddItemToObject(json, "time_nodes", nodes);
+    cJSON_AddItemToObject(json, "weekdays", wdays);
+
+    cJSON_AddNumberToObject(json, "jitter_sec", cfg->jitter_sec);
+    cJSON_AddNumberToObject(json, "piggyback_window_sec", cfg->piggyback_window_sec);
+    cJSON_AddNumberToObject(json, "min_battery_pct", cfg->min_battery_pct);
+    cJSON_AddBoolToObject(json, "power_only", cfg->power_only);
+    return json;
+}
+
 /* ==================== Public API (JSON) Implementation ==================== */
 
 /**
@@ -1740,6 +1863,10 @@ aicam_result_t json_config_parse_json_object(const char *json_str, aicam_global_
     if (cJSON_IsObject(vstream))
         parse_video_stream_config(vstream, &config->video_stream);
 
+    cJSON *hota = cJSON_GetObjectItem(root, "http_ota_config");
+    if (cJSON_IsObject(hota))
+        parse_http_ota_config(hota, &config->http_ota);
+
     cJSON *auth_mgr = cJSON_GetObjectItem(root, "auth_mgr");
     if (cJSON_IsObject(auth_mgr))
         parse_auth_mgr(auth_mgr, &config->auth_mgr);
@@ -1790,6 +1917,7 @@ aicam_result_t json_config_serialize_json_object(const aicam_global_config_t *co
     cJSON_AddItemToObject(root, "webhook_config", serialize_webhook_config(&config->webhook_config));
     cJSON_AddItemToObject(root, "capture_upload_config", serialize_capture_upload_config(&config->capture_upload));
     cJSON_AddItemToObject(root, "video_stream_config", serialize_video_stream_config(&config->video_stream));
+    cJSON_AddItemToObject(root, "http_ota_config", serialize_http_ota_config(&config->http_ota));
     cJSON_AddItemToObject(root, "auth_mgr", serialize_auth_mgr(&config->auth_mgr));
 
     // Print to string buffer

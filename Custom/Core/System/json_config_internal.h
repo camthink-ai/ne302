@@ -342,6 +342,8 @@
 
 // Remote command
 #define NVS_KEY_MQTT_REMOTE_CMD_ENABLE  "mqtt_rc_en"
+#define NVS_KEY_MQTT_REMOTE_OTA_ENABLE  "mqtt_rc_ota"
+#define NVS_KEY_MQTT_PRESENCE_ENABLE    "mqtt_pres_en"
 #define NVS_KEY_MQTT_REMOTE_CMD_LISTEN  "mqtt_rc_lsn"
 
 // Chunked image upload
@@ -443,6 +445,22 @@
 #define NVS_KEY_VSTREAM_BITRATE     "vs_br"
 #define NVS_KEY_VSTREAM_GOP_SEC     "vs_gop"
 
+// HTTP/HTTPS OTA configuration key names (CT-OTA/1)
+#define NVS_KEY_HOTA_VERSION        "hota_ver"
+#define NVS_KEY_HOTA_ENABLE         "hota_en"
+#define NVS_KEY_HOTA_URL            "hota_url"
+#define NVS_KEY_HOTA_AUTH_TYPE      "hota_auth"
+#define NVS_KEY_HOTA_SECRET         "hota_sec"
+#define NVS_KEY_HOTA_CHANNEL        "hota_ch"
+#define NVS_KEY_HOTA_NODE_CNT       "hota_ncnt"
+#define NVS_KEY_HOTA_NODE_FMT       "hota_n_%u"
+#define NVS_KEY_HOTA_WDAY_FMT       "hota_w_%u"
+#define NVS_KEY_HOTA_JITTER         "hota_jit"
+#define NVS_KEY_HOTA_PIGGYBACK      "hota_pb"
+#define NVS_KEY_HOTA_MIN_BAT        "hota_bat"
+#define NVS_KEY_HOTA_POWER_ONLY     "hota_pwr"
+#define NVS_KEY_HOTA_CA_CERT_PATH   "hota_ca_p"
+
 
  /* ==================== Internal Function Prototypes ==================== */
  
@@ -471,6 +489,8 @@ aicam_result_t json_config_save_capture_upload_to_nvs(const capture_upload_confi
 aicam_result_t json_config_load_capture_upload_from_nvs(capture_upload_config_t *config);
 aicam_result_t json_config_save_video_stream_to_nvs(const video_stream_param_t *config);
 aicam_result_t json_config_load_video_stream_from_nvs(video_stream_param_t *config);
+aicam_result_t json_config_save_http_ota_to_nvs(const http_ota_config_t *config);
+aicam_result_t json_config_load_http_ota_from_nvs(http_ota_config_t *config);
  aicam_result_t json_config_save_to_nvs(const aicam_global_config_t *config);
  aicam_result_t json_config_load_from_nvs(aicam_global_config_t *config);
  
@@ -499,6 +519,7 @@ aicam_result_t json_config_load_video_stream_from_nvs(video_stream_param_t *conf
 /* Clamp/normalize capture-upload fields in place; used by the web-API setter
  * and by config-file import so both land on the same safe values. */
  void json_config_capture_upload_normalize(capture_upload_config_t *norm);
+ void json_config_http_ota_normalize(http_ota_config_t *norm);
  
  /* --- From json_config_utils.c --- */
  uint32_t json_config_crc32(const void *data, size_t length);

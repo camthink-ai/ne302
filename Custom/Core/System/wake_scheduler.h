@@ -32,12 +32,17 @@ extern "C" {
 typedef enum {
     WAKE_DUTY_CAPTURE       = 0,  /**< from work_mode_config_t.timer_trigger     */
     WAKE_DUTY_UPLOAD_FLUSH  = 1,  /**< from capture_upload_config_t.schedule_min */
+    WAKE_DUTY_OTA_CHECK     = 2,  /**< from http_ota_config_t + server defer     */
     WAKE_DUTY_MAX
 } wake_duty_t;
+
+#define WAKE_EVENT_FLAG_OTA_REGULAR  (1u << 0)
+#define WAKE_EVENT_FLAG_OTA_DEFER    (1u << 1)
 
 typedef struct {
     wake_duty_t duty;
     uint64_t    due_unix_sec;     /**< absolute wall-clock time in seconds */
+    uint8_t     flags;            /**< WAKE_EVENT_FLAG_* (duty-specific)   */
 } wake_event_t;
 
 /**
@@ -59,6 +64,56 @@ uint64_t wake_scheduler_next_event(uint64_t now_unix_sec,
  *        capture intervals. 0 if SCHEDULED mode not active or no nodes.
  */
 uint64_t wake_scheduler_next_flush(uint64_t now_unix_sec);
+
+/**
+ * @brief Next scheduled HTTP OTA check time (earliest of regular fixed
+ *        time-of-day nodes + deterministic jitter, and any active one-shot
+ *        server defer deadline). 0 if HTTP OTA disabled or no schedule.
+ */
+uint64_t wake_scheduler_next_ota_check(uint64_t now_unix_sec);
+
+/**
+ * @brief Next regular (non-deferred) HTTP OTA time-of-day node strictly after
+ *        now (and after ota_handled_at). Returns 0 if HTTP OTA is disabled,
+ *        no regular nodes exist, OR an active server defer deadline is pending
+ *        in the future (prevents piggyback from bypassing server defer).
+ */
+uint64_t wake_scheduler_next_regular_ota_node(uint64_t now_unix_sec);
+
+/**
+ * @brief Persist a one-shot server-requested defer deadline (UTC unix seconds).
+ *        Survives intermediate unrelated wakes (e.g. capture/PIR/flush).
+ *        Pass 0 to clear.
+ */
+void wake_scheduler_set_ota_defer(uint64_t due_unix_sec);
+
+/**
+ * @brief Read current persisted server defer deadline (0 if none).
+ */
+uint64_t wake_scheduler_get_ota_defer(void);
+
+/**
+ * @brief Earliest upcoming capture or upload-flush event (excludes HTTP OTA).
+ *        Used by capture/upload status APIs so next_scheduled_at reflects
+ *        only capture/upload schedules.
+ */
+uint64_t wake_scheduler_next_capture_or_upload(uint64_t now_unix_sec,
+                                               uint32_t horizon_sec,
+                                               wake_event_t *out);
+
+/**
+ * @brief Clear HTTP OTA handled & defer markers (e.g. when user updates
+ *        http_ota_config so newly configured time nodes take effect immediately).
+ */
+void wake_scheduler_clear_ota_state(void);
+
+/**
+ * @brief Claim/acknowledge a WAKE_DUTY_OTA_CHECK event from due_events().
+ *        Clears ota_defer_due_at if WAKE_EVENT_FLAG_OTA_DEFER is set, and
+ *        advances ota_handled_at ONLY if WAKE_EVENT_FLAG_OTA_REGULAR is set.
+ *        Flushes state to NVS immediately.
+ */
+void wake_scheduler_claim_ota_event(const wake_event_t *ev);
 
 /**
  * @brief Next capture node at or after now (same time scale as
