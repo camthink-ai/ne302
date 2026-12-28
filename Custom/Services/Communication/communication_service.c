@@ -20,6 +20,7 @@
 #include "common_utils.h"
 #include "service_init.h"
 #include "mqtt_service.h"
+#include "ble_prov_service.h"
 #include "device_service.h"
 #include "u0_module.h"
 #include "json_config_mgr.h"
@@ -7428,6 +7429,9 @@ static void on_wifi_ap_ready(const char *if_name, aicam_result_t result)
                  * ran mid-bring-up) clobber the solid-on, and this callback fires once
                  * only — the LED then stayed blinking while the AP was running. */
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+                /* Sync BLE provisioning with AP bring-up (queued if ble_prov_service
+                 * has not started yet and applied automatically on service start). */
+                ble_prov_service_open();
             } else {
                 LOG_SVC_WARN("Failed to start WiFi AP: %d", up_result);
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);

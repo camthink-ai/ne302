@@ -18,6 +18,8 @@
 #include "mm_halow_netif.h"
 #include "sl_net_netif.h"
 #include "netif_manager.h"
+#include "ble_prov_service.h"
+#include "device_service.h"
 #include "usb_cherry.h"
 #if NETIF_WIFI_HALOW_IS_ENABLE
 #include "mmwlan.h"
@@ -1011,8 +1013,22 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     else {
         result = communication_configure_interface(if_name, &config);
         if (result != AICAM_OK) {
+            if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0 &&
+                !communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
+                /* Failed AP reconfig bounce left AP down: keep BLE and LED synced. */
+                device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
+                ble_prov_service_close();
+            }
             cJSON_Delete(request_json);
             return api_response_error(ctx, API_BUSINESS_ERROR_NETWORK_TIMEOUT, "Failed to configure WiFi interface");
+        }
+        if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0 &&
+            communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
+            /* Reconfiguring AP brings it UP (even if it was previously asleep):
+             * keep BLE provisioning, LED and sleep timer synced with live AP state. */
+            web_server_ap_sleep_timer_reset();
+            device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+            ble_prov_service_open();
         }
         if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
             network_sync_manual_preferred_after_connect(COMM_TYPE_WIFI);
@@ -1334,6 +1350,10 @@ aicam_result_t network_disconnect_handler(http_handler_context_t *ctx) {
     aicam_result_t result = communication_disconnect_network(if_name);
     if (result != AICAM_OK) {
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to disconnect WiFi interface");
+    }
+    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
+        device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
+        ble_prov_service_close();
     }
     
     // Create response

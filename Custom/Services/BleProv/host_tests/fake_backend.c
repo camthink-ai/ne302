@@ -169,6 +169,7 @@ void fake_reset(void)
     fake.upload_protocol = UPLOAD_PROTO_WEBHOOK;
     fake_copy_text(fake.webhook.auth_type, sizeof(fake.webhook.auth_type), "none");
     fake.mqtt.base_config.port = 1883;
+    fake.ap_connected = true;
 
     // A unit with every module the build has code for: the communication
     // service reports Wi-Fi as available always, the others once their

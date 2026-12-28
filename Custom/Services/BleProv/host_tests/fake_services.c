@@ -129,7 +129,13 @@ communication_type_t communication_type_from_string(const char *str)
 
 aicam_bool_t communication_is_interface_connected(const char *if_name)
 {
-    return (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 && fake.sta_connected) ? AICAM_TRUE : AICAM_FALSE;
+    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
+        return fake.ap_connected ? AICAM_TRUE : AICAM_FALSE;
+    }
+    if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
+        return fake.sta_connected ? AICAM_TRUE : AICAM_FALSE;
+    }
+    return AICAM_FALSE;
 }
 
 aicam_result_t communication_get_interface_config(const char *if_name, netif_config_t *config)
@@ -199,12 +205,18 @@ aicam_result_t communication_apply_wifi_credentials(const char *ssid, const char
 aicam_result_t communication_start_interface(const char *if_name)
 {
     fake_record("start_interface %s", if_name);
+    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
+        fake.ap_connected = true;
+    }
     return AICAM_OK;
 }
 
 aicam_result_t communication_stop_interface(const char *if_name)
 {
     fake_record("stop_interface %s", if_name);
+    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
+        fake.ap_connected = false;
+    }
     return AICAM_OK;
 }
 

@@ -532,10 +532,16 @@ static aicam_result_t wifi_join(const char *ssid, const char *bssid)
     aicam_result_t ret = communication_apply_wifi_credentials(ssid, bssid);
 
     if (ret != AICAM_OK) {
-        LOG_SVC_WARN(LOG_TAG "wifi join failed (%d), retrying without the AP\r\n", (int)ret);
-        communication_stop_interface(NETIF_NAME_WIFI_AP);
+        aicam_bool_t ap_was_up = communication_is_interface_connected(NETIF_NAME_WIFI_AP);
+        LOG_SVC_WARN(LOG_TAG "wifi join failed (%d), retrying%s\r\n",
+                     (int)ret, ap_was_up ? " without the AP" : "");
+        if (ap_was_up) {
+            communication_stop_interface(NETIF_NAME_WIFI_AP);
+        }
         ret = communication_apply_wifi_credentials(ssid, bssid);
-        communication_start_interface(NETIF_NAME_WIFI_AP);
+        if (ap_was_up) {
+            communication_start_interface(NETIF_NAME_WIFI_AP);
+        }
     }
     return ret;
 }
