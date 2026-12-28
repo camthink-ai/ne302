@@ -6,7 +6,7 @@ title: API Endpoint Reference
 
 # API Endpoint Reference
 
-All **189** endpoints grouped by module. Data is extracted directly from
+All **198** endpoints grouped by module. Data is extracted directly from
 the route registration tables in the firmware source, so it always matches the
 code. Click a module to see methods, paths and auth requirements.
 
@@ -25,5 +25,6 @@ code. Click a module to see methods, paths and auth requirements.
 | [MQTT](./mqtt.md) | MQTT connection configuration and status | 8 |
 | [Webhook](./webhook.md) | Event callback notification configuration | 6 |
 | [OTA Upgrade](./ota.md) | Firmware over-the-air upgrade | 7 |
+| [HTTP OTA Sync](./http_ota.md) | Scheduled HTTP/HTTPS firmware version check and OTA upgrade | 9 |
 | [AI Model Management](./ai_management.md) | Upload, switch and configure AI models | 6 |
 | [Model Validation](./model_validation.md) | AI model package validation | 2 |

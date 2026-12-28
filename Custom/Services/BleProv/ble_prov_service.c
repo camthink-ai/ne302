@@ -8,8 +8,8 @@
 #include "ct_prov_dispatch.h"
 #include "sl_rsi_ble_gatt.h"
 #include "sl_rsi_ble_ctprov.h"
+#include "sl_net_netif.h"
 #include "sl_utility.h"
-#include "device_service.h"
 #include "web_server.h"
 #include "drtc.h"
 #include "storage.h"
@@ -18,12 +18,9 @@
 
 #define LOG_TAG "[BLE_PROV] "
 
-#define BLE_PROV_WINDOW_MS           (5U * 60U * 1000U)  ///< advertising stays on this long after a double click
-#define BLE_PROV_WINDOW_MAX_MS       (30U * 60U * 1000U) ///< the window never outlives this, whatever connects
-#define BLE_PROV_RECONNECT_GRACE_MS  (60U * 1000U)       ///< advertising resumes this long after a link drops mid-session
-#define BLE_PROV_SESSION_IDLE_MS     (5U * 60U * 1000U)  ///< a silent link is dropped after this
+#define BLE_PROV_SESSION_IDLE_MS     (5U * 60U * 1000U)  ///< a silent link is dropped back to advertising after this
 #define BLE_PROV_TICK_MS             2000U
-#define BLE_PROV_NWP_READY_WAIT_MS   10000U              ///< double click right after boot: wait for the Wi-Fi chip
+#define BLE_PROV_NWP_READY_WAIT_MS   10000U              ///< wait for the Wi-Fi chip on boot/wake
 #define BLE_PROV_WORKER_EXIT_WAIT_MS 1000U               ///< stop/factory-reset waits this long for the worker to leave
 #define BLE_PROV_APPLY_EXIT_WAIT_MS  3000U               ///< factory reset waits this long for an in-flight apply
 #define BLE_PROV_WORKER_EXIT_POLL_MS 50U
@@ -46,8 +43,7 @@ static const char *const s_state_name[] = { "off", "advertising", "connected", "
 // Strict FIFO messages handed to the bleProv service worker through a pool of
 // message slots (4-byte index tokens in ThreadX queues).
 typedef enum {
-    PROV_MSG_TOGGLE = 1,
-    PROV_MSG_OPEN,
+    PROV_MSG_OPEN = 1,
     PROV_MSG_CLOSE,
     PROV_MSG_CONNECT,
     PROV_MSG_SUBSCRIBE,
@@ -83,18 +79,16 @@ typedef struct {
 static struct {
     volatile bool running;
     volatile bool stop_requested;
+    volatile bool want_open;        ///< desired BLE window state, synced with AP lifecycle
     volatile uint8_t state;
     volatile bool tick_pending;
     volatile bool bond_save_pending;
     volatile bool apply_config_pending;
     volatile bool rejoin_pending;
     bool subscribed;        ///< client enabled D2C indications (owned by bleProv thread)
-    bool delivered;         ///< a config.set was stored in this window
-    bool scan_ran;          ///< a Wi-Fi scan ran in this window (may need STA rejoin on cancel)
+    bool delivered;         ///< a config.set was stored in the current session
+    bool scan_ran;          ///< a Wi-Fi scan ran in the current session (may need STA rejoin on cancel)
     bool close_pending;     ///< session.close answered; drop the link
-    bool led_held;
-    uint32_t window_opened_ms;   ///< the window ends at most BLE_PROV_WINDOW_MAX_MS after this
-    uint32_t window_deadline;
     uint32_t last_activity;
     uint8_t tx_message_id;
     char name[SL_CTPROV_NAME_MAX_LEN + 1];
@@ -487,7 +481,10 @@ static void cb_scan(void *user, const char *section, const char *cursor, cJSON *
     (void)user;
     ble_prov_config_scan(section, cursor, data, result);
     if (result->code == CTPROV_OK && (cursor == NULL || cursor[0] == '\0')) {
-        g_prov.scan_ran = true;
+        g_prov.scan_ran  = true;
+        // A fresh scan pauses STA regardless of any earlier config.set in this
+        // session; clear delivered so cancelling after scan still rejoins STA.
+        g_prov.delivered = false;
     }
 }
 
@@ -571,21 +568,6 @@ static void send_protocol_error(ct_prov_err_t code, const char *message)
 
 // ==================== window state ====================
 
-static void led_take(void)
-{
-    device_service_indicator_hold(AICAM_TRUE);
-    device_service_set_indicator_state(SYSTEM_INDICATOR_BLE_PROVISIONING);
-    g_prov.led_held = true;
-}
-
-static void led_release(void)
-{
-    if (g_prov.led_held) {
-        device_service_indicator_hold(AICAM_FALSE);
-        g_prov.led_held = false;
-    }
-}
-
 /// @brief Name suffix "<MODEL>-XXXXXX" -> the 3 MAC bytes in display order
 static void mac_suffix_from_name(uint8_t suffix[3])
 {
@@ -600,7 +582,7 @@ static void mac_suffix_from_name(uint8_t suffix[3])
 }
 
 /// @brief Wi-Fi chip up, HAL callbacks registered, GATT database present.
-///        Blocking; false when the chip did not come up in time.
+///        Blocking; false when the chip did not come up in time or close was requested.
 static bool ble_prov_prepare(void)
 {
     uint8_t adv[SL_BLE_GATT_ADV_DATA_MAX];
@@ -609,6 +591,9 @@ static bool ble_prov_prepare(void)
     int32_t status;
 
     for (uint32_t waited = 0; !sl_si91x_is_device_initialized(); waited += 500) {
+        if (!g_prov.want_open || g_prov.stop_requested || sl_net_wifi_is_recovering()) {
+            return false;
+        }
         if (waited >= BLE_PROV_NWP_READY_WAIT_MS) {
             LOG_SVC_ERROR(LOG_TAG "Wi-Fi chip is not up, provisioning window not opened\r\n");
             return false;
@@ -671,15 +656,13 @@ static bool adv_start(void)
 static void window_open(void)
 {
     session_reset();
-    g_prov.delivered        = false;
-    g_prov.scan_ran         = false;
-    g_prov.last_activity    = (uint32_t)rtc_get_uptime_ms();
-    g_prov.window_opened_ms = g_prov.last_activity;
-    g_prov.window_deadline  = g_prov.last_activity + BLE_PROV_WINDOW_MS;
+    g_prov.delivered     = false;
+    g_prov.scan_ran      = false;
+    g_prov.last_activity = (uint32_t)rtc_get_uptime_ms();
 
-    led_take();
-    if (!ble_prov_prepare() || !adv_start()) {
-        led_release();
+    if (sl_net_wifi_is_recovering() || !ble_prov_prepare() ||
+        !g_prov.want_open || g_prov.stop_requested || sl_net_wifi_is_recovering() ||
+        !adv_start()) {
         g_prov.state = PROV_OFF;
     }
 }
@@ -688,13 +671,14 @@ static void window_close(const char *why)
 {
     bool need_scan_rejoin = g_prov.scan_ran && !g_prov.delivered && !g_prov.stop_requested;
 
-    g_prov.scan_ran = false;
+    g_prov.scan_ran  = false;
+    g_prov.delivered = false;
+    session_reset();
     if (sl_ble_gatt_is_connected()) {
         sl_ble_gatt_disconnect();
     }
     sl_ble_gatt_adv_stop();
     g_prov.state = PROV_OFF;
-    led_release();
     LOG_SVC_INFO(LOG_TAG "provisioning window closed (%s)\r\n", why);
 
     if (need_scan_rejoin) {
@@ -712,7 +696,12 @@ static void ble_prov_apply_thread(void *argument)
         if (g_prov.apply_config_pending) {
             g_prov.apply_config_pending = false;
             g_prov.rejoin_pending = false;
+            // Refresh the shared sleep timer across potentially long network apply
+            // (Wi-Fi retry / cellular / HaLow) so low-power 90s idle sleep does not
+            // fire mid-apply.
+            web_server_ap_sleep_timer_reset();
             ble_prov_config_apply();
+            web_server_ap_sleep_timer_reset();
             // BUSY was raised by the thread that stored the configuration
             ble_prov_config_set_applying(false);
         } else if (g_prov.rejoin_pending) {
@@ -757,8 +746,10 @@ static void handle_write(const ble_prov_write_t *item)
     if (g_prov.state != PROV_CONNECTED && g_prov.state != PROV_READY) {
         return;
     }
-    g_prov.state       = PROV_READY;
+    g_prov.state         = PROV_READY;
     g_prov.last_activity = now;
+    // Active BLE provisioning traffic keeps the shared AP/BLE sleep timer alive
+    web_server_ap_sleep_timer_reset();
 
     if (ct_prov_assembler_expire(&g_rx, now)) {
         send_protocol_error(CTPROV_ERR_INVALID_MESSAGE, "fragment reassembly timeout");
@@ -783,43 +774,116 @@ static void handle_write(const ble_prov_write_t *item)
         return;
     }
     send_packet(out_kind, g_tx, len);
+    // Refresh again after completing the request (e.g. ~10s communication.scan)
+    // so the shared AP/low-power idle countdown starts from response completion.
+    g_prov.last_activity = (uint32_t)rtc_get_uptime_ms();
+    web_server_ap_sleep_timer_reset();
 
     if (g_prov.close_pending) {
-        // session.close was answered: disconnect and leave close_pending set so
-        // handle_disconnect() closes the provisioning window instead of reopening
-        // advertising (session_reset() clears it).
+        // session.close was answered: drop the client link; handle_disconnect()
+        // resets the session and resumes advertising while AP stays open.
         sl_ble_gatt_disconnect();
     }
 }
 
 static void handle_disconnect(void)
 {
-    uint32_t now = (uint32_t)rtc_get_uptime_ms();
-    bool finished = g_prov.delivered || g_prov.close_pending;
+    bool need_scan_rejoin = g_prov.scan_ran && !g_prov.delivered && !g_prov.stop_requested;
 
+    g_prov.scan_ran  = false;
+    g_prov.delivered = false;
     session_reset();
-    if (finished) {
-        window_close("session complete");
-    } else {
-        // Link lost mid-session (or between pairing and GATT): let the client
-        // reconnect, but only within the grace, not the whole window
-        g_prov.window_deadline = now + BLE_PROV_RECONNECT_GRACE_MS;
-        if (!adv_start()) {
-            window_close("advertising failed");
-        }
+
+    if (sl_net_wifi_is_recovering() || !sl_ble_gatt_profile_is_valid()) {
+        // NWP recovery invalidated the GATT server; wait for handle_tick() to
+        // rebuild and resume advertising once recovery finishes.
+        g_prov.state = PROV_OFF;
+        return;
+    }
+
+    if (need_scan_rejoin) {
+        g_prov.rejoin_pending = true;
+        apply_request();
+    }
+
+    if (!g_prov.want_open || g_prov.stop_requested) {
+        window_close(g_prov.stop_requested ? "service stopped" : "ap closed");
+        return;
+    }
+
+    // Stay open in sync with AP: resume advertising for the next session.
+    // If NWP is momentarily busy (e.g. applying Wi-Fi), handle_tick() retries.
+    if (!adv_start()) {
+        g_prov.state = PROV_OFF;
     }
 }
 
 static void handle_tick(uint32_t now)
 {
-    // Keep the device awake and its AP up while the window is open
-    web_server_ap_sleep_timer_reset();
+    if (!g_prov.want_open) {
+        if (g_prov.state != PROV_OFF) {
+            window_close("ap closed");
+        } else if (sl_ble_gatt_is_connected()) {
+            // Reap any peer that connected in the close-vs-connect race window.
+            (void)sl_ble_gatt_disconnect();
+        }
+        return;
+    }
 
-    // Every connection moves the deadline out, so that a reconnecting client
-    // is not cut off. This end does not move: whoever keeps connecting, the
-    // window is over this long after the button was pressed.
-    if ((uint32_t)(now - g_prov.window_opened_ms) >= BLE_PROV_WINDOW_MAX_MS) {
-        window_close("open for too long");
+    if (sl_net_wifi_is_recovering() || !sl_si91x_is_device_initialized()) {
+        // Wi-Fi chip is booting or recovering; wait for it to come back before
+        // rebuilding the GATT server or issuing BLE commands.
+        if (g_prov.state != PROV_OFF) {
+            g_prov.scan_ran  = false;
+            g_prov.delivered = false;
+            session_reset();
+            g_prov.state = PROV_OFF;
+        }
+        return;
+    }
+
+    if (!sl_ble_gatt_profile_is_valid()) {
+        // Fresh boot or a recovery path rebooted the Wi-Fi chip: database,
+        // callbacks and link are gone; rebuild and resume advertising in sync
+        // with AP.
+        if (g_prov.state != PROV_OFF) {
+            LOG_SVC_WARN(LOG_TAG "Wi-Fi chip was restarted, rebuilding the BLE server\r\n");
+            g_prov.scan_ran  = false;
+            g_prov.delivered = false;
+            session_reset();
+            g_prov.state = PROV_OFF;
+        }
+        if (ble_prov_prepare() && g_prov.want_open && !g_prov.stop_requested && !sl_net_wifi_is_recovering()) {
+            (void)adv_start();
+        }
+        return;
+    }
+
+    if (g_prov.state == PROV_OFF) {
+        // Disconnect any stale HAL link before attempting to resume advertising.
+        if (sl_ble_gatt_is_connected()) {
+            (void)sl_ble_gatt_disconnect();
+            return;
+        }
+        // Previous open/adv_start failed transiently (e.g. NWP busy): retry.
+        (void)adv_start();
+        return;
+    }
+
+    if (g_prov.state == PROV_ADVERTISING) {
+        // Guard with !is_connected(): bleGatt clears advertising and sets connected
+        // before PROV_MSG_CONNECT is dequeued here.
+        if (!sl_ble_gatt_is_advertising() && !sl_ble_gatt_is_connected()) {
+            (void)adv_start();
+        }
+        return;
+    }
+
+    // Connected session: if the HAL link is already gone (e.g. a disconnect event
+    // was dropped when the queue was full), recover immediately instead of waiting
+    // for the 5-minute idle timeout.
+    if (!sl_ble_gatt_is_connected()) {
+        handle_disconnect();
         return;
     }
 
@@ -829,23 +893,14 @@ static void handle_tick(uint32_t now)
         send_protocol_error(CTPROV_ERR_INVALID_MESSAGE, "fragment reassembly timeout");
     }
 
-    if (!sl_ble_gatt_profile_is_valid()) {
-        // A recovery path rebooted the Wi-Fi chip: database, callbacks and
-        // link are gone; start over so the client can reconnect.
-        LOG_SVC_WARN(LOG_TAG "Wi-Fi chip was restarted, rebuilding the BLE server\r\n");
-        bool reopen = (g_prov.state == PROV_ADVERTISING);   // a live session cannot be resumed
-        session_reset();
-        g_prov.state = PROV_OFF;
-        if (!(reopen && (int32_t)(g_prov.window_deadline - now) > 0 && ble_prov_prepare() && adv_start())) {
-            window_close("Wi-Fi chip restarted");
+    // Connected session: drop a silent/zombie peer back to advertising so
+    // another client can connect, without closing the BLE window.
+    if ((uint32_t)(now - g_prov.last_activity) >= BLE_PROV_SESSION_IDLE_MS) {
+        LOG_SVC_INFO(LOG_TAG "dropping idle BLE session (%u ms silent)\r\n",
+                     (unsigned)(now - g_prov.last_activity));
+        if (sl_ble_gatt_disconnect() == SL_BLE_GATT_SUCCESS) {
+            g_prov.last_activity = now;
         }
-        return;
-    }
-    if (g_prov.state == PROV_ADVERTISING && (int32_t)(now - g_prov.window_deadline) >= 0) {
-        window_close("no client within the window");
-    } else if (g_prov.state != PROV_OFF && g_prov.state != PROV_ADVERTISING &&
-               (uint32_t)(now - g_prov.last_activity) >= BLE_PROV_SESSION_IDLE_MS) {
-        window_close("session idle");
     }
 }
 
@@ -871,40 +926,40 @@ static void ble_prov_worker(void *argument)
         }
 
         switch (type) {
-            case PROV_MSG_TOGGLE:
-                if (g_prov.state != PROV_OFF) {
-                    window_close("double click");
-                } else {
-                    window_open();
-                }
-                break;
-
             case PROV_MSG_OPEN:
-                if (g_prov.state == PROV_OFF) {
+                if (g_prov.want_open && g_prov.state == PROV_OFF) {
                     window_open();
                 }
                 break;
 
             case PROV_MSG_CLOSE:
-                if (g_prov.state != PROV_OFF) {
-                    window_close("cli request");
+                if (!g_prov.want_open && g_prov.state != PROV_OFF) {
+                    window_close("ap closed");
                 }
                 break;
 
             case PROV_MSG_CONNECT:
-                if (g_prov.state != PROV_OFF) {
+                if (g_prov.state != PROV_OFF && g_prov.want_open && !g_prov.stop_requested) {
                     session_reset();
+                    g_prov.delivered     = false;
+                    g_prov.scan_ran      = false;
                     g_prov.state         = PROV_CONNECTED;
                     g_prov.last_activity = (uint32_t)rtc_get_uptime_ms();
-                    // A live session keeps the window open: a reconnect after it must
-                    // still be inside the grace, not outside the original deadline
-                    g_prov.window_deadline = g_prov.last_activity + BLE_PROV_WINDOW_MS;
+                    // A BLE peer connecting refreshes the shared AP/BLE sleep
+                    // timer, mirroring AP client association.
+                    web_server_ap_sleep_timer_reset();
+                } else if (sl_ble_gatt_is_connected()) {
+                    // Peer connected right as the window closed: drop it so the
+                    // single peripheral slot is never leaked to a zombie link.
+                    (void)sl_ble_gatt_disconnect();
                 }
                 break;
 
             case PROV_MSG_SUBSCRIBE:
                 if (g_prov.state != PROV_OFF) {
-                    g_prov.subscribed = msg->u.subscribed;
+                    g_prov.subscribed    = msg->u.subscribed;
+                    g_prov.last_activity = (uint32_t)rtc_get_uptime_ms();
+                    web_server_ap_sleep_timer_reset();
                 }
                 break;
 
@@ -915,14 +970,14 @@ static void ble_prov_worker(void *argument)
                 break;
 
             case PROV_MSG_DISCONNECT:
-                if (g_prov.state != PROV_OFF) {
+                if (g_prov.state == PROV_CONNECTED || g_prov.state == PROV_READY) {
                     handle_disconnect();
                 }
                 break;
 
             case PROV_MSG_TICK:
                 g_prov.tick_pending = false;
-                if (g_prov.state != PROV_OFF) {
+                if (g_prov.state != PROV_OFF || g_prov.want_open || sl_ble_gatt_is_connected()) {
                     handle_tick((uint32_t)rtc_get_uptime_ms());
                 }
                 break;
@@ -971,8 +1026,9 @@ static int ble_prov_cmd(int argc, char *argv[])
         bonds_lock();
         bond_count = g_bonds.count;
         bonds_unlock();
-        printf("ble prov: window=%s state=%s profile=%u adv=%u conn=%u enc=%u mtu=%u bonds=%u/%u\r\n",
-               ble_prov_service_is_active() ? "open" : "closed", s_state_name[g_prov.state],
+        printf("ble prov: window=%s want=%u state=%s profile=%u adv=%u conn=%u enc=%u mtu=%u bonds=%u/%u\r\n",
+               ble_prov_service_is_active() ? "open" : "closed", g_prov.want_open ? 1 : 0,
+               s_state_name[g_prov.state],
                sl_ble_gatt_profile_is_valid() ? 1 : 0, sl_ble_gatt_is_advertising() ? 1 : 0,
                sl_ble_gatt_is_connected() ? 1 : 0, sl_ble_gatt_is_encrypted() ? 1 : 0, sl_ble_gatt_mtu(),
                (unsigned)bond_count, BLE_PROV_BOND_MAX);
@@ -984,7 +1040,11 @@ static int ble_prov_cmd(int argc, char *argv[])
             printf("ble prov: service is not running\r\n");
             return -1;
         }
-        (void)prov_post_simple(want ? PROV_MSG_OPEN : PROV_MSG_CLOSE, 50);
+        if (want) {
+            ble_prov_service_open();
+        } else {
+            ble_prov_service_close();
+        }
         printf("ble prov: provisioning window %s requested\r\n", want ? "open" : "close");
         return 0;
     }
@@ -1018,10 +1078,24 @@ static debug_cmd_reg_t ble_prov_cmd_table[] = {
 
 // ==================== public API ====================
 
-void ble_prov_service_toggle(void)
+void ble_prov_service_open(void)
 {
+    if (g_prov.stop_requested) {
+        return;
+    }
+    g_prov.want_open = true;
     if (g_prov.running) {
-        (void)prov_post_simple(PROV_MSG_TOGGLE, 50);
+        (void)prov_post_simple(PROV_MSG_OPEN, 50);
+    }
+}
+
+void ble_prov_service_close(void)
+{
+    bool was_open = g_prov.want_open || (g_prov.state != PROV_OFF);
+
+    g_prov.want_open = false;
+    if (g_prov.running && was_open) {
+        (void)prov_post_simple(PROV_MSG_CLOSE, 50);
     }
 }
 
@@ -1119,7 +1193,10 @@ aicam_result_t ble_prov_service_start(void)
     if (g_prov.timer != NULL) {
         osTimerStart(g_prov.timer, BLE_PROV_TICK_MS);
     }
-    LOG_SVC_INFO(LOG_TAG "started (double click opens the provisioning window)\r\n");
+    if (g_prov.want_open) {
+        (void)prov_post_simple(PROV_MSG_OPEN, 50);
+    }
+    LOG_SVC_INFO(LOG_TAG "started (synced with AP lifecycle)\r\n");
     return AICAM_OK;
 }
 
@@ -1127,6 +1204,7 @@ aicam_result_t ble_prov_service_stop(void)
 {
     uint32_t waited = 0;
 
+    g_prov.want_open = false;
     if (!g_prov.running && g_prov.worker == NULL) {
         return AICAM_OK;
     }

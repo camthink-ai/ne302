@@ -56,6 +56,9 @@ MODULE_META = {
     "file":              ("File Management", "文件管理",
                           "File browser and file transfer",
                           "文件浏览器与文件传输"),
+    "http_ota":          ("HTTP OTA Sync", "HTTP 定时版本同步",
+                          "Scheduled HTTP/HTTPS firmware version check and OTA upgrade",
+                          "HTTP/HTTPS 定时固件版本检查与自动升级"),
     "isp":               ("ISP Tuning", "图像调优 (ISP)",
                           "Image quality parameter get/set",
                           "图像效果参数的读取与设置"),
@@ -91,7 +94,7 @@ MODULE_META = {
 # 按 sidebar 展示顺序排列；新模块自动追加到末尾
 MODULE_ORDER = [
     "auth", "network", "device", "work_mode", "capture", "preview",
-    "isp", "rtmp", "rtsp", "file", "mqtt", "webhook", "ota",
+    "isp", "rtmp", "rtsp", "file", "mqtt", "webhook", "ota", "http_ota",
     "ai_management", "model_validation",
 ]
 

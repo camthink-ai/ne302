@@ -33,6 +33,7 @@
 #include "web_recovery.h"
 #include "netif_manager.h"
 #include "sl_net_netif.h"
+#include "ble_prov_service.h"
 
 #define WEB_SERVER_STACK_SIZE (1024 * 32)
 #define WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE (1024 * 12)
@@ -1543,6 +1544,7 @@ aicam_result_t web_server_ap_sleep_timer_init(uint32_t sleep_timeout)
     g_web_server.ap_sleep_timeout = sleep_timeout;
     g_web_server.last_request_time = get_relative_timestamp();
     g_web_server.ap_sleep_enabled = AICAM_TRUE;
+    g_web_server.ap_timeout_closed = AICAM_FALSE;
     g_web_server.ap_wake_retries = 0;
     
     LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with timeout: %u seconds\n", sleep_timeout);
@@ -1562,6 +1564,7 @@ aicam_result_t web_server_ap_sleep_timer_reset(void)
      * Note: this only extends an already-running AP; it never wakes a
      * stopped AP (USB/PoE/STA HTTP traffic must not re-enable a slept AP). */
     g_web_server.last_request_time = get_relative_timestamp();
+    g_web_server.ap_timeout_closed = AICAM_FALSE;
 
     return AICAM_OK;
 }
@@ -1573,6 +1576,7 @@ aicam_result_t web_server_ap_wake_request(void)
     }
 
     g_web_server.last_request_time = get_relative_timestamp();
+    g_web_server.ap_timeout_closed = AICAM_FALSE;
     g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
     if (s_ap_timer_wake_sem != NULL) {
         osSemaphoreRelease(s_ap_timer_wake_sem);
@@ -1620,7 +1624,9 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
             if (ret == AICAM_OK) {
                 g_web_server.ap_wake_retries = 0;
                 g_web_server.last_request_time = get_relative_timestamp();
+                g_web_server.ap_timeout_closed = AICAM_FALSE;
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+                ble_prov_service_open();
             } else {
                 LOG_SVC_ERROR("[WEB_SERVER] Failed to start AP: %d", ret);
                 if (ret == AICAM_ERROR_NOT_SUPPORTED ||
@@ -1635,7 +1641,10 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
             }
         } else {
             g_web_server.ap_wake_retries = 0;
+            g_web_server.last_request_time = get_relative_timestamp();
+            g_web_server.ap_timeout_closed = AICAM_FALSE;
             device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+            ble_prov_service_open();
         }
         return AICAM_OK;
     }
@@ -1650,7 +1659,7 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
     }
 
     if (time_since_last_request >= g_web_server.ap_sleep_timeout) {
-        // Shutdown AP hotspot
+        // Shutdown AP hotspot and synced BLE provisioning
         if (communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
             LOG_SVC_INFO("[WEB_SERVER] AP is connected, AP sleep timeout reached (%u seconds), shutting down AP hotspot", (uint32_t)g_web_server.ap_sleep_timeout);
             aicam_result_t ret = communication_stop_interface(NETIF_NAME_WIFI_AP);
@@ -1659,8 +1668,15 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
             }
             else {
                 // Set indicator to slow blink (AP off, system running)
+                g_web_server.ap_timeout_closed = AICAM_TRUE;
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
+                ble_prov_service_close();
             }
+        } else if (!g_web_server.ap_timeout_closed) {
+            // Edge-triggered once on timeout expiry so BLE closes even if AP was
+            // already down, without killing a later manual `bleprov on` CLI request.
+            g_web_server.ap_timeout_closed = AICAM_TRUE;
+            ble_prov_service_close();
         }
     } else if (communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
         // Log remaining time for debugging (only every 60 seconds to avoid spam)
@@ -1685,6 +1701,7 @@ aicam_result_t web_server_ap_sleep_timer_enable(aicam_bool_t enabled)
     
     if (enabled) {
         g_web_server.last_request_time = get_relative_timestamp();
+        g_web_server.ap_timeout_closed = AICAM_FALSE;
         LOG_SVC_INFO("[WEB_SERVER] AP sleep timer enabled");
     } else {
         LOG_SVC_INFO("[WEB_SERVER] AP sleep timer disabled");
@@ -1734,6 +1751,7 @@ aicam_result_t web_server_ap_sleep_timer_update(uint32_t sleep_timeout)
                  prev_timeout, sleep_timeout);
     g_web_server.ap_sleep_timeout = sleep_timeout;
     g_web_server.last_request_time = get_relative_timestamp();
+    g_web_server.ap_timeout_closed = AICAM_FALSE;
     if (prev_timeout != 0 && sleep_timeout == 0) {
         /* Explicit non-0 -> 0 ("never") transition: wake AP if it was asleep. */
         g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;

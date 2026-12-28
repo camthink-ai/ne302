@@ -2,8 +2,9 @@
  * @file ble_prov_service.h
  * @brief BLE provisioning service — CT-Prov/1 GATT server for the
  *        communication configuration (Wi-Fi / cellular / HaLow / MQTT /
- *        webhook). A double click on the button opens and closes the
- *        provisioning window.
+ *        webhook). Its open/close lifecycle is synced with the Wi-Fi AP:
+ *        enabled at boot / 2 s long press alongside AP, and closed together
+ *        with AP when ap_sleep_time expires (or kept open when set to 0).
  */
 #ifndef BLE_PROV_SERVICE_H
 #define BLE_PROV_SERVICE_H
@@ -21,10 +22,17 @@ aicam_result_t ble_prov_service_deinit(void);
 service_state_t ble_prov_service_get_state(void);
 
 /**
- * @brief Open or close the provisioning window (double click entry point).
- *        Safe from any thread: the work runs on the service thread.
+ * @brief Open the BLE provisioning window (synced with AP start / long-press wake).
+ *        Safe from any thread and before ble_prov_service_start(): if called
+ *        before the service starts, the open request is applied on start.
  */
-void ble_prov_service_toggle(void);
+void ble_prov_service_open(void);
+
+/**
+ * @brief Close the BLE provisioning window (synced with AP sleep / shutdown).
+ *        Safe from any thread: idempotent when already closed.
+ */
+void ble_prov_service_close(void);
 
 /**
  * @brief Whether the window is open (advertising, or in a session)

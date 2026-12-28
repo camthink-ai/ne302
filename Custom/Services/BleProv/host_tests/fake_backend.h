@@ -30,6 +30,7 @@ typedef struct {
     communication_type_t current_type;
     communication_type_t preferred_type;
     uint32_t connected_types;                       ///< bit (1 << communication_type_t) per connected type
+    bool ap_connected;
     bool sta_connected;
     char sta_ssid[NETIF_SSID_VALUE_SIZE];
     uint32_t available_types;                       ///< bit (1 << communication_type_t) per network the unit has

@@ -227,7 +227,7 @@ switch (current_comm_type) {
 }
 ```
 
-> **Note**: the AP no longer supports a password in this firmware version — it always runs open (a WiFi-chip firmware limitation: with a password set on the AP, the STA can no longer connect to networks). `password` only reports what is stored in the configuration; it is not applied. `ap_sleep_time` accepts the fixed choices 0 (never) / 600 / 1200 / 1800 seconds.
+> **Note**: the AP no longer supports a password in this firmware version — it always runs open (a WiFi-chip firmware limitation: with a password set on the AP, the STA can no longer connect to networks). `password` only reports what is stored in the configuration; it is not applied. `ap_sleep_time` accepts the fixed choices 0 (never) / 600 / 1200 / 1800 seconds and also governs the synced BLE provisioning window (both AP and BLE close together on timeout, and both wake together on a 2 s button long press or when `ap_sleep_time` switches from non-zero to `0`).
 
 > **Addressing**: `ip_address` is the LIVE interface address. `ap_ip` / `ap_netmask` is the configured plan the next AP start applies — web-configurable via POST `/network/wifi/config`; unset values mean the factory plan (192.168.10.10/24). The USB RNDIS "follow hotspot" mode mirrors this plan (the USB PC leases `<ap_ip first three octets>.251`, outside the hotspot DHCP pool 100..250).
 
@@ -266,7 +266,7 @@ Hotspot address example (AP mode):
 | ssid | string | yes | network name (1-31 chars) |
 | password | string | no | STA: password (8-63 chars; omit for open networks). AP: accepted and stored but **not applied** — the hotspot always runs open in this firmware version |
 | bssid | string | no | target BSSID |
-| ap_sleep_time | number | no | hotspot idle sleep time (AP mode only): only 0 (never) / 600 / 1200 / 1800 seconds; other values are rejected |
+| ap_sleep_time | number | no | hotspot & BLE provisioning idle sleep time (AP mode only): only 0 (never) / 600 / 1200 / 1800 seconds; other values are rejected. Switching from non-zero to `0` immediately wakes both AP and BLE if they were asleep |
 | ip_address | string | no | hotspot static IP (AP mode only, dotted quad). Must be sent together with `netmask`; absent fields keep their stored values. Applied immediately by bouncing the hotspot (clients disconnect and reconnect; the gateway/DHCP pool follow the new address). The USB "follow hotspot" mode switches with it |
 | netmask | string | no | hotspot netmask (AP mode only). The pair must pass validation — dotted quad, contiguous mask no longer than /24 (the fixed 100..250 DHCP pool must stay inside the subnet), and a usable host address; invalid pairs are rejected with 400 |
 
@@ -288,6 +288,8 @@ Hotspot address example (AP mode):
 ```json
 {"interface": "wl"}
 ```
+
+> Use `"interface": "ap"` to shut down the hotspot explicitly; synced BLE provisioning closes together with it and the status LED switches to 1 Hz slow blink.
 
 ---
 

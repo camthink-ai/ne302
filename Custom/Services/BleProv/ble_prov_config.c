@@ -243,6 +243,16 @@ static void uppercase(char *text)
     }
 }
 
+static bool has_prefix_ci(const char *text, const char *prefix)
+{
+    for (; *prefix != '\0'; text++, prefix++) {
+        if (tolower((unsigned char)*text) != tolower((unsigned char)*prefix)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ==================== device identity ====================
 
 /// @brief True for "<MODEL>-<6 hex digits>" with the model of this firmware.
@@ -522,10 +532,16 @@ static aicam_result_t wifi_join(const char *ssid, const char *bssid)
     aicam_result_t ret = communication_apply_wifi_credentials(ssid, bssid);
 
     if (ret != AICAM_OK) {
-        LOG_SVC_WARN(LOG_TAG "wifi join failed (%d), retrying without the AP\r\n", (int)ret);
-        communication_stop_interface(NETIF_NAME_WIFI_AP);
+        aicam_bool_t ap_was_up = communication_is_interface_connected(NETIF_NAME_WIFI_AP);
+        LOG_SVC_WARN(LOG_TAG "wifi join failed (%d), retrying%s\r\n",
+                     (int)ret, ap_was_up ? " without the AP" : "");
+        if (ap_was_up) {
+            communication_stop_interface(NETIF_NAME_WIFI_AP);
+        }
         ret = communication_apply_wifi_credentials(ssid, bssid);
-        communication_start_interface(NETIF_NAME_WIFI_AP);
+        if (ap_was_up) {
+            communication_start_interface(NETIF_NAME_WIFI_AP);
+        }
     }
     return ret;
 }
@@ -966,7 +982,7 @@ static ct_prov_err_t validate_webhook(const cJSON *section, ct_prov_result_t *re
                      sizeof(g_plan.webhook.secret) - 1, result);
     if (err != CTPROV_OK) return err;
 
-    if (strncasecmp(g_plan.webhook.url, "http://", 7) != 0 && strncasecmp(g_plan.webhook.url, "https://", 8) != 0) {
+    if (!has_prefix_ci(g_plan.webhook.url, "http://") && !has_prefix_ci(g_plan.webhook.url, "https://")) {
         return fail(result, CTPROV_ERR_INVALID_ARGUMENT, "webhook.url must be an http:// or https:// URI");
     }
     g_plan.sections |= SEC_WEBHOOK;

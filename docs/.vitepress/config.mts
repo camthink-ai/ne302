@@ -169,7 +169,7 @@ function endpointItems(lang: 'en' | 'zh', linkPrefix: string) {
   const dir = resolve(process.cwd(), lang === 'en' ? 'web-api/endpoints' : 'zh/web-api/endpoints')
   const order = [
     'auth', 'network', 'device', 'work_mode', 'capture', 'preview',
-    'isp', 'rtmp', 'rtsp', 'file', 'mqtt', 'webhook', 'ota',
+    'isp', 'rtmp', 'rtsp', 'file', 'mqtt', 'webhook', 'ota', 'http_ota',
     'ai_management', 'model_validation',
   ]
   return readdirSync(dir)

@@ -315,8 +315,8 @@ static const service_module_t g_service_registry[] = {
         .get_state_func = ble_prov_service_get_state,
         .config = NULL,
         .auto_start = AICAM_TRUE,
-        /* After device_service (3): its start owns the button callbacks, which
-         * the BLE window's double click routes through. */
+        /* After device_service (3) and communication_service (2): BLE provisioning
+         * opens and closes in sync with the Wi-Fi AP lifecycle. */
         .init_priority = 12,
         .required_in_low_power = AICAM_FALSE,
         .depends_on = {"communication_service"},   // BLE rides on the Wi-Fi chip

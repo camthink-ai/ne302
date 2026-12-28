@@ -93,6 +93,30 @@ static void retries_the_wifi_join_without_the_access_point(void)
     ble_prov_config_apply();
     expect_calls_from(before, expected, sizeof(expected) / sizeof(expected[0]), ctx);
     CHECK(fake.sta_connected, ctx, "the second join succeeded");
+    CHECK(fake.ap_connected, ctx, "the access point was restored after retry");
+}
+
+static void retries_wifi_join_without_resurrecting_stopped_ap(void)
+{
+    const char *ctx = "apply wifi retry ap-down";
+    const char *expected[] = {
+        "apply_wifi ssid=Office bssid=-",
+        "apply_wifi ssid=Office bssid=-",
+    };
+
+    fake.ap_connected = false;
+    fake.fail_code = AICAM_ERROR_TIMEOUT;
+    fake_copy_text(fake.fail_token, sizeof(fake.fail_token), "apply_wifi");
+    config_call_t call = set_call("{\"wifi\":{\"ssid\":\"Office\"}}", ctx);
+
+    expect_ok(&call, ctx);
+    call_free(&call);
+    uint32_t before = calls_total();
+
+    ble_prov_config_apply();
+    expect_calls_from(before, expected, sizeof(expected) / sizeof(expected[0]), ctx);
+    CHECK(fake.sta_connected, ctx, "the second join succeeded without touching AP");
+    CHECK(!fake.ap_connected, ctx, "stopped AP was not resurrected");
 }
 
 #if BLE_PROV_TEST_ALL_INTERFACES
@@ -189,6 +213,8 @@ void test_apply(void)
 #endif
     fake_reset();
     retries_the_wifi_join_without_the_access_point();
+    fake_reset();
+    retries_wifi_join_without_resurrecting_stopped_ap();
     fake_reset();
     apply_spends_the_plan();
     fake_reset();

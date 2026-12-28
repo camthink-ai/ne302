@@ -260,6 +260,7 @@ typedef struct {
     uint32_t ap_sleep_timeout;        ///< AP sleep timeout in seconds
     uint64_t last_request_time;       ///< Last request timestamp
     aicam_bool_t ap_sleep_enabled;    ///< Whether AP sleep is enabled
+    aicam_bool_t ap_timeout_closed;   ///< Edge latch: BLE/AP already closed for current timeout window
     volatile uint8_t ap_wake_retries; ///< Remaining explicit AP wake attempts (0 = idle)
     void* ap_sleep_timer_thread;      ///< AP sleep timer thread
 } web_server_t;

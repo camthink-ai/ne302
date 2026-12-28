@@ -1,6 +1,6 @@
 {
   "base_path": "/api/v1",
-  "total_endpoints": 189,
+  "total_endpoints": 198,
   "modules": {
     "ai_management": {
       "source": "Custom/Services/Web/api/api_ai_management_module.c",
@@ -112,7 +112,7 @@
     },
     "device": {
       "source": "Custom/Services/Web/api/api_device_module.c",
-      "source_sha256": "7971476163e22e4a",
+      "source_sha256": "b3d85c16956ae4e0",
       "routes": [
         {
           "method": "GET",
@@ -374,6 +374,66 @@
         }
       ]
     },
+    "http_ota": {
+      "source": "Custom/Services/Web/api/api_http_ota_module.c",
+      "source_sha256": "e84c268a689a0631",
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/api/v1/system/http-ota/config",
+          "handler": "http_ota_config_get_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/http-ota/config",
+          "handler": "http_ota_config_set_handler",
+          "require_auth": true
+        },
+        {
+          "method": "PUT",
+          "path": "/api/v1/system/http-ota/config",
+          "handler": "http_ota_config_set_handler",
+          "require_auth": true
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/system/http-ota/status",
+          "handler": "http_ota_status_get_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/http-ota/check",
+          "handler": "http_ota_check_handler",
+          "require_auth": true
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/system/http-ota/ca-cert",
+          "handler": "http_ota_ca_cert_get_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/http-ota/ca-cert",
+          "handler": "http_ota_ca_cert_set_handler",
+          "require_auth": true
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/v1/system/http-ota/ca-cert",
+          "handler": "http_ota_ca_cert_delete_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/http-ota/clear-blacklist",
+          "handler": "http_ota_clear_bl_handler",
+          "require_auth": true
+        }
+      ]
+    },
     "isp": {
       "source": "Custom/Services/Web/api/api_isp_module.c",
       "source_sha256": "5ab0cd9d1ba41c8d",
@@ -592,7 +652,7 @@
     },
     "model_validation": {
       "source": "Custom/Services/Web/api/api_model_validation_module.c",
-      "source_sha256": "adf561f037a89fbb",
+      "source_sha256": "104bf0e5c74f740c",
       "routes": [
         {
           "method": "POST",
@@ -610,7 +670,7 @@
     },
     "mqtt": {
       "source": "Custom/Services/Web/api/api_mqtt_module.c",
-      "source_sha256": "6a52fff264ca951f",
+      "source_sha256": "ca04c137c4679994",
       "routes": [
         {
           "method": "GET",
@@ -664,7 +724,7 @@
     },
     "network": {
       "source": "Custom/Services/Web/api/api_network_module.c",
-      "source_sha256": "7da11d2401897436",
+      "source_sha256": "ba0b38a2976b0470",
       "routes": [
         {
           "method": "GET",
@@ -970,7 +1030,7 @@
     },
     "ota": {
       "source": "Custom/Services/Web/api/api_ota_module.c",
-      "source_sha256": "6e4dc296836dad30",
+      "source_sha256": "b6a9e371852dc56a",
       "routes": [
         {
           "method": "POST",
@@ -1156,7 +1216,7 @@
     },
     "work_mode": {
       "source": "Custom/Services/Web/api/api_work_mode_module.c",
-      "source_sha256": "52dfba6b1ba24fb4",
+      "source_sha256": "4bbe7d2a09a90c1c",
       "routes": [
         {
           "method": "GET",
