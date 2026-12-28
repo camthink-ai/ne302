@@ -41,6 +41,27 @@ static bool is_programmable(const uint8_t *dst, const uint8_t *src, size_t size)
     return true;
 }
 
+/* XSPI2 NOR memory-mapped window (0x70000000+) is cacheable when D-Cache is
+ * enabled. Indirect XSPI writes/erases bypass D-Cache, so memory-mapped
+ * readers (NVS, SystemState/OTA info, sysclk) could otherwise observe stale
+ * bytes or stale 0xFF lines. Call while holding storage_lock(). */
+static void storage_invalidate_flash_dcache(uint32_t offset, size_t size)
+{
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+    if (size == 0U || (SCB->CCR & SCB_CCR_DC_Msk) == 0U) {
+        return;
+    }
+    uint32_t start = (FS_BASE_MEM_START + offset) & ~31U;
+    uint32_t end   = (FS_BASE_MEM_START + offset + (uint32_t)size + 31U) & ~31U;
+    if (end > start) {
+        SCB_InvalidateDCache_by_Addr((void *)start, (int32_t)(end - start));
+    }
+#else
+    (void)offset;
+    (void)size;
+#endif
+}
+
 static int mem_block_read(const struct lfs_config *cfg, lfs_block_t block,
                          lfs_off_t off, void *buffer, lfs_size_t size) 
 {
@@ -67,6 +88,7 @@ static int mem_block_prog(const struct lfs_config *cfg, lfs_block_t block,
     mem_block_dev_t *dev = (mem_block_dev_t *)cfg->context;
     uint32_t addr = dev->start_addr + block * dev->block_size + off;
     int ret = LFS_ERR_OK;
+    bool wrote = false;
 
     if (size > sizeof(old_data)) {
         return LFS_ERR_IO;
@@ -82,6 +104,7 @@ static int mem_block_prog(const struct lfs_config *cfg, lfs_block_t block,
         ret = LFS_ERR_CORRUPT;
         goto out;
     }
+    wrote = true;
     if (XSPI_NOR_Write((const uint8_t *)buffer, addr, size) != 0) {
         ret = LFS_ERR_IO;
         goto out;
@@ -89,6 +112,9 @@ static int mem_block_prog(const struct lfs_config *cfg, lfs_block_t block,
 
 out:
     XSPI_NOR_EnableMemoryMappedMode();
+    if (wrote) {
+        storage_invalidate_flash_dcache(addr, size);
+    }
     storage_unlock();
     return ret;
 }
@@ -114,6 +140,7 @@ static int mem_block_erase(const struct lfs_config *cfg, lfs_block_t block)
 
 out:
     XSPI_NOR_EnableMemoryMappedMode();
+    storage_invalidate_flash_dcache(block_addr, dev->block_size);
     storage_unlock();
     return ret;
 }
@@ -531,14 +558,11 @@ int storage_flash_write(uint32_t offset, void *data, size_t size)
 {
     storage_lock();
     XSPI_NOR_DisableMemoryMappedMode();
-    if (XSPI_NOR_Write((uint8_t *)data, offset, size) != 0) {
-        XSPI_NOR_EnableMemoryMappedMode();
-        storage_unlock();
-        return -1; 
-    }
+    int ret = (XSPI_NOR_Write((uint8_t *)data, offset, size) == 0) ? 0 : -1;
     XSPI_NOR_EnableMemoryMappedMode();
+    storage_invalidate_flash_dcache(offset, size);
     storage_unlock();
-    return 0;
+    return ret;
 }
 
 int storage_flash_read(uint32_t offset, void *data, size_t size)
@@ -580,10 +604,13 @@ int storage_flash_erase(uint32_t offset, size_t num_blk)
     XSPI_NOR_DisableMemoryMappedMode();
 
     const size_t YIELD_INTERVAL = 16;
+    size_t batch_first = 0;
 
     for (size_t i = 0; i < num_blk; i++) {
         if (XSPI_NOR_Erase4K(offset + i * FLASH_BLOCK_SIZE) != 0) {
             XSPI_NOR_EnableMemoryMappedMode();
+            storage_invalidate_flash_dcache(offset + batch_first * FLASH_BLOCK_SIZE,
+                                            (i - batch_first + 1U) * FLASH_BLOCK_SIZE);
             storage_unlock();
             if (lock_preemption && self) {
                 tx_thread_preemption_change(self, old_threshold, &old_threshold);
@@ -595,6 +622,9 @@ int storage_flash_erase(uint32_t offset, size_t num_blk)
         if ((i + 1) % YIELD_INTERVAL == 0 || i == num_blk - 1) {
             // Re-enable MM — flash access is now safe for other tasks
             XSPI_NOR_EnableMemoryMappedMode();
+            storage_invalidate_flash_dcache(offset + batch_first * FLASH_BLOCK_SIZE,
+                                            (i - batch_first + 1U) * FLASH_BLOCK_SIZE);
+            batch_first = i + 1U;
             storage_unlock();
 
             HAL_IWDG_Refresh(&hiwdg);
@@ -706,14 +736,11 @@ static int storage_flash_erase4K(uint32_t offset, size_t size)
         return -1; 
     }
 
-    if (XSPI_NOR_Erase4K(offset) != 0) {
-        XSPI_NOR_EnableMemoryMappedMode();
-        storage_unlock();
-        return -1; 
-    }
+    int ret = (XSPI_NOR_Erase4K(offset) == 0) ? 0 : -1;
     XSPI_NOR_EnableMemoryMappedMode();
+    storage_invalidate_flash_dcache(offset, FS_FLASH_BLK);
     storage_unlock();
-    return 0;
+    return ret;
 }
 
 static void nvs_lock(void *mutex_id)
