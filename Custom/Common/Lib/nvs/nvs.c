@@ -636,9 +636,23 @@ end:
     return rc;
 }
 
+static inline void nvs_fs_lock(nvs_fs_t *fs)
+{
+    if (fs->mutex_ops.lock && fs->mutex) {
+        fs->mutex_ops.lock(fs->mutex);
+    }
+}
+
+static inline void nvs_fs_unlock(nvs_fs_t *fs)
+{
+    if (fs->mutex_ops.unlock && fs->mutex) {
+        fs->mutex_ops.unlock(fs->mutex);
+    }
+}
+
 int nvs_clear(nvs_fs_t *fs)
 {
-    int rc;
+    int rc = 0;
     uint32_t addr;
 
     if (!fs->ready) {
@@ -646,14 +660,16 @@ int nvs_clear(nvs_fs_t *fs)
         return -EACCES;
     }
 
+    nvs_fs_lock(fs);
     for (uint16_t i = 0; i < fs->sector_count; i++) {
         addr = i << ADDR_SECT_SHIFT;
         rc = nvs_flash_erase_sector(fs, addr);
         if (rc) {
-            return rc;
+            break;
         }
     }
-    return 0;
+    nvs_fs_unlock(fs);
+    return rc;
 }
 
 int nvs_init(nvs_fs_t *fs)
@@ -716,6 +732,8 @@ size_t nvs_write(nvs_fs_t *fs, const char *key, const void *data, size_t len)
         return -EINVAL;
     }
 
+    nvs_fs_lock(fs);
+
     wlk_addr = fs->ate_wra;
     rd_addr = wlk_addr;
 
@@ -723,7 +741,7 @@ size_t nvs_write(nvs_fs_t *fs, const char *key, const void *data, size_t len)
         rd_addr = wlk_addr;
         rc = nvs_prev_ate(fs, &wlk_addr, &wlk_ate);
         if (rc) {
-            return rc;
+            goto end;
         }
         if ((strncmp(wlk_ate.key, key, NVS_KEY_SIZE) == 0) && (!nvs_ate_crc8_check(&wlk_ate))) {
             prev_found = true;
@@ -740,25 +758,25 @@ size_t nvs_write(nvs_fs_t *fs, const char *key, const void *data, size_t len)
 
         if (len == 0) {
             if (wlk_ate.len == 0U) {
-                return 0;
+                rc = 0;
+                goto end;
             }
         } else if (len == wlk_ate.len) {
             rc = nvs_flash_block_cmp(fs, rd_addr, data, len);
             if (rc <= 0) {
-                return rc;
+                goto end;
             }
         }
     } else {
         if (len == 0) {
-            return 0;
+            rc = 0;
+            goto end;
         }
     }
 
     if (data_size) {
         required_space = data_size + ate_size;
     }
-
-    fs->mutex_ops.lock(fs->mutex);
 
     gc_count = 0;
     while (1) {
@@ -789,7 +807,7 @@ size_t nvs_write(nvs_fs_t *fs, const char *key, const void *data, size_t len)
     }
     rc = len;
 end:
-    fs->mutex_ops.unlock(fs->mutex);
+    nvs_fs_unlock(fs);
     return rc;
 }
 
@@ -818,6 +836,8 @@ size_t nvs_read_hist(nvs_fs_t *fs, const char *key, void *data, size_t len,
         return -EINVAL;
     }
 
+    nvs_fs_lock(fs);
+
     cnt_his = 0U;
 
     wlk_addr = fs->ate_wra;
@@ -839,7 +859,8 @@ size_t nvs_read_hist(nvs_fs_t *fs, const char *key, void *data, size_t len,
 
     if (((wlk_addr == fs->ate_wra) && (strncmp(wlk_ate.key, key, NVS_KEY_SIZE) != 0)) ||
         (wlk_ate.len == 0U) || (cnt_his < cnt)) {
-        return -ENOENT;
+        rc = -ENOENT;
+        goto err;
     }
 
     rd_addr &= ADDR_SECT_MASK;
@@ -849,9 +870,10 @@ size_t nvs_read_hist(nvs_fs_t *fs, const char *key, void *data, size_t len,
         goto err;
     }
 
-    return wlk_ate.len;
+    rc = wlk_ate.len;
 
 err:
+    nvs_fs_unlock(fs);
     return rc;
 }
 
@@ -878,6 +900,8 @@ size_t nvs_calc_free_space(nvs_fs_t *fs)
 
     ate_size = nvs_al_size(fs, sizeof(struct nvs_ate));
 
+    nvs_fs_lock(fs);
+
     free_space = 0;
     for (uint16_t i = 1; i < fs->sector_count; i++) {
         free_space += (fs->sector_size - ate_size);
@@ -888,6 +912,7 @@ size_t nvs_calc_free_space(nvs_fs_t *fs)
     while (1) {
         rc = nvs_prev_ate(fs, &step_addr, &step_ate);
         if (rc) {
+            nvs_fs_unlock(fs);
             return rc;
         }
 
@@ -896,6 +921,7 @@ size_t nvs_calc_free_space(nvs_fs_t *fs)
         while (1) {
             rc = nvs_prev_ate(fs, &wlk_addr, &wlk_ate);
             if (rc) {
+                nvs_fs_unlock(fs);
                 return rc;
             }
             if ((strncmp(wlk_ate.key, step_ate.key, NVS_KEY_SIZE) == 0) ||
@@ -915,6 +941,7 @@ size_t nvs_calc_free_space(nvs_fs_t *fs)
         }
 
     }
+    nvs_fs_unlock(fs);
     return free_space;
 }
 
