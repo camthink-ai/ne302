@@ -28,23 +28,31 @@ open at the time of writing.
 
 ## Opening the provisioning window
 
-The server only advertises inside a provisioning window, which needs the
-camera at hand:
+The BLE provisioning window is synchronized with the Wi-Fi AP lifecycle:
 
-- A **double click on the capture button** opens the window; another double
-  click closes it (`bleprov on` and `bleprov off` do the same from the debug
-  command line). The LED blinks at 2 Hz while the window is open.
-- A double click right after boot waits up to 10 seconds for the Wi-Fi chip.
-- The window lasts **5 minutes**. A live session keeps it open; a link that
-  stays silent for 5 minutes is dropped. Whatever connects, the window ends
-  **30 minutes** after the double click at the latest.
-- When the link is lost in the middle of a session, advertising resumes for a
-  **60 second grace period** so the client can reconnect.
-- Once a `config.set` has been delivered, the disconnect that ends the
-  session closes the window: the device disappears from the app's scan list.
+- **Boot / 2 s long-press wake:** Whenever the Wi-Fi AP comes up (normal boot
+  or 2-second button long-press wakeup from low-power sleep; skipped on
+  fast-capture wakes where AP is not started), BLE advertising starts
+  automatically alongside the AP. The status LED follows the AP state (solid on
+  while AP/BLE are active, 1 Hz slow blink when off).
+- **2 s long press while running:** Wakes both the Wi-Fi AP and BLE together if
+  they have slept, or refreshes the shared idle timer and keeps both open if
+  already active. (`bleprov on` and `bleprov off` remain available from the
+  debug command line for manual control.)
+- **Close / timeout:** Follows `ap_sleep_time` (`0` = never close; `600` /
+  `1200` / `1800` s idle timeout) — when the AP idle timer expires, both AP and
+  BLE shut down together; switching `ap_sleep_time` from non-zero to `0` wakes
+  both back up. In low-power configuration mode, both stay open until the 90 s
+  idle sleep triggers.
+- **Activity & disconnects:** BLE advertising alone does not reset the AP/sleep
+  timer; a BLE client connection or request refreshes it, mirroring AP client /
+  HTTP activity. A silent link is dropped after **5 minutes** and returns to
+  advertising without closing the window. After any disconnect (including after
+  `config.set` / `session.close`), advertising resumes as long as the AP stays
+  open.
 
-`bleprov status` prints the window, the state, the link and how many bonds are
-stored.
+`bleprov status` prints the window, desired sync flag, state, link and how many
+bonds are stored.
 
 ## What a client can do
 
@@ -135,7 +143,7 @@ and devices) before it can connect again.
 | Queued events (HAL / service) | 20 |
 | Scan page / snapshot | up to 24 networks (3500 B budget) / 64 networks |
 | Stored bonds | 4 |
-| Window, at most | 30 minutes after the double click |
+| Window lifetime | Synced with Wi-Fi AP (`ap_sleep_time`: 0 / 600 / 1200 / 1800 s) |
 
 ## Differences from the protocol documents
 
