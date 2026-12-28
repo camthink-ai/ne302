@@ -211,6 +211,10 @@ jobs:
           echo "Packing full OTA bundle..."
           make pkg-bundle STEDGEAI_VARIANT=${{ matrix.stedgeai_variant }}
 
+          echo "Packing USB one-click flash package..."
+          python Script/usb_flash.py --layout-only \
+            --zip "build/ne302_USB_flash_${{ steps.context.outputs.version }}-stedgeai-${{ matrix.stedgeai_variant }}.zip"
+
           echo "::notice::Build completed successfully"
           echo "::endgroup::"
 
@@ -243,6 +247,14 @@ jobs:
           echo "Found $HEX_COUNT hex file(s):"
           ls -lh build/*.hex 2>/dev/null || true
 
+          USB_ZIP_COUNT=$(find build -name "ne302_USB_flash_*.zip" -type f 2>/dev/null | wc -l)
+          if [ "$USB_ZIP_COUNT" -lt 1 ]; then
+            echo "::error::Expected the USB one-click flash package, found $USB_ZIP_COUNT"
+            exit 1
+          fi
+          echo "Found USB one-click flash package(s):"
+          ls -lh build/ne302_USB_flash_*.zip
+
           echo "Debug ELF file (for addr2line crash symbolication):"
           ls -lh build/*.elf 2>/dev/null || echo "::error::No APP ELF found in build/"
           echo "::endgroup::"
@@ -256,6 +268,7 @@ jobs:
             ./build/*.bin
             ./build/*.hex
             ./build/*.elf
+            ./build/*.zip
           retention-days: 30
           compression-level: 6
 
@@ -287,7 +300,7 @@ jobs:
 
           FSBL_COUNT=$(find ./build -name "*FSBL_signed.bin" -type f 2>/dev/null | wc -l)
           PKG_COUNT=$(find ./build -name "*_pkg.bin" -type f 2>/dev/null | wc -l)
-          WAKECORE_COUNT=$(find ./build -name "*_wakecore.bin" -type f 2>/dev/null | wc -l)
+          WAKECORE_COUNT=$(find ./build -iname "*_wakecore.bin" -type f 2>/dev/null | wc -l)
 
           echo "Found artifacts:"
           echo "  FSBL: $FSBL_COUNT file(s)"
@@ -299,6 +312,14 @@ jobs:
             echo "::error::No build artifacts found for release"
             exit 1
           fi
+
+          USB_ZIP_COUNT=$(find ./build -name "ne302_USB_flash_*.zip" -type f 2>/dev/null | wc -l)
+          if [ "$USB_ZIP_COUNT" -lt 1 ]; then
+            echo "::error::Expected the USB one-click flash package, found $USB_ZIP_COUNT"
+            exit 1
+          fi
+          echo "USB one-click flash package(s):"
+          ls -lh ./build/ne302_USB_flash_*.zip
 
           echo "Total: $TOTAL binary file(s)"
           ls -lh ./build/*.bin
@@ -325,6 +346,7 @@ jobs:
             - **`*_bundle.bin`** — Full OTA bundle (FSBL+APP+WEB+Model+WiFi in one file); upload via Web UI → System Settings → Firmware Upgrade → Import Firmware → Advanced Options → Full Bundle One-Click Upgrade
             - **`*_WakeCore.bin`** - Files for flashing the WakeCore
             - **`*.hex`** - Combined HEX file for STM32CubeProgrammer one-click flash
+            - **`ne302_USB_flash_*.zip`** — USB one-click flash, no ST-LINK: BOOT0 on, run `flash.bat` / `flash.sh`, set BOOT0 back and power-cycle. STM32CubeProgrammer 2.19 only (other versions untested). NVS (serial number, MAC) is not touched.
 
             **Debug symbols:**
             - **`ne302_App.elf`** — APP ELF with debug symbols; use with `arm-none-eabi-addr2line -e ne302_App.elf -f -C 0x<addr>` to symbolicate crash addresses
@@ -339,6 +361,7 @@ jobs:
             ./build/*_bundle.bin
             ./build/*_WakeCore.bin
             ./build/*.hex
+            ./build/ne302_USB_flash_*.zip
             ./build/ne302_App.elf
           draft: false
           prerelease: false
