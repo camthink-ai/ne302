@@ -92,6 +92,12 @@ int sl_net_update_strorage_scan_result(uint32_t timeout_ms);
 ///        and ACTIVE-scan only its current channel. Falls back to full when
 ///        softAP is not up. Web/manual scans should keep full_channel=1.
 int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channel);
+/// @brief Full-channel scan that pauses STA/AP for the sweep, restores softAP
+///        immediately, and leaves STA down for the caller to rejoin asynchronously
+///        (used by BLE provisioning so Wi-Fi reconnect does not stall GATT).
+///        If sta_paused_out is non-NULL, receives whether STA was UP before the
+///        sweep and left paused by this call (evaluated under sl_net_mutex).
+int sl_net_update_strorage_scan_result_deferred_sta(uint32_t timeout_ms, bool *sta_paused_out);
 /// @brief If softAP is UP on a different channel, briefly re-home it onto
 ///        `channel` (1-14). No-op when already aligned or AP is down (channel
 ///        is stored for the next ap_up). Used before same-channel STA reconnect.

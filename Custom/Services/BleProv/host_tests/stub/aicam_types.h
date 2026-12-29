@@ -11,6 +11,7 @@ typedef enum {
     AICAM_ERROR_INVALID_PARAM = -2,
     AICAM_ERROR_NO_MEMORY = -4,
     AICAM_ERROR_TIMEOUT = -5,
+    AICAM_ERROR_BUSY = -6,
     AICAM_ERROR_NOT_INITIALIZED = -36,
 } aicam_result_t;
 

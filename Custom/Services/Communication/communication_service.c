@@ -2778,22 +2778,34 @@ aicam_result_t communication_disconnect_network(const char *if_name)
 
 /* ==================== Network Scanning ==================== */
 
-aicam_result_t communication_start_network_scan(wireless_scan_callback_t callback)
+static aicam_result_t communication_start_network_scan_internal(wireless_scan_callback_t callback,
+                                                                bool restore_sta,
+                                                                bool *sta_paused_out)
 {
+    (void)callback;
+    if (sta_paused_out != NULL) {
+        *sta_paused_out = false;
+    }
     if (!g_communication_service.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    
+
+    communication_service_lock();
     if (g_communication_service.scan_in_progress) {
+        communication_service_unlock();
         return AICAM_ERROR_BUSY;
     }
-    
     g_communication_service.scan_in_progress = AICAM_TRUE;
+    communication_service_unlock();
 
-    aicam_result_t result = nm_wireless_update_scan_result(3000);
+    aicam_result_t result = restore_sta
+        ? nm_wireless_update_scan_result(3000)
+        : nm_wireless_update_scan_result_deferred_sta(NETIF_NAME_WIFI_STA, 3000, sta_paused_out);
     if (result != AICAM_OK) {
+        communication_service_lock();
         g_communication_service.scan_in_progress = AICAM_FALSE;
         g_communication_service.stats.last_error_code = result;
+        communication_service_unlock();
         return result;
     }
 
@@ -2811,6 +2823,17 @@ aicam_result_t communication_start_network_scan(wireless_scan_callback_t callbac
     }
     
     return AICAM_OK;
+}
+
+aicam_result_t communication_start_network_scan(wireless_scan_callback_t callback)
+{
+    return communication_start_network_scan_internal(callback, true, NULL);
+}
+
+aicam_result_t communication_start_network_scan_deferred_sta(wireless_scan_callback_t callback,
+                                                             bool *sta_paused_out)
+{
+    return communication_start_network_scan_internal(callback, false, sta_paused_out);
 }
 
 aicam_bool_t communication_is_scan_in_progress(void)

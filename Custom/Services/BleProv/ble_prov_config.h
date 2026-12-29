@@ -60,6 +60,10 @@ void ble_prov_config_reset_persisted(void);
 /// @brief Forget the scan snapshot (the cursor is only valid within a connection)
 void ble_prov_config_scan_reset(void);
 
+/// @brief True if a Wi-Fi scan in the current session paused an active STA link
+///        that still needs to be restored on cancel/disconnect or non-Wi-Fi apply.
+bool ble_prov_config_scan_paused_sta(void);
+
 /// @brief Mark whether an apply is running: scan and config.set answer BUSY
 ///        while the network configuration paths are in use.
 void ble_prov_config_set_applying(bool applying);

@@ -5,6 +5,7 @@
     extern "C" {
 #endif
 
+#include <stdbool.h>
 #include "lwip/netif.h"
 #include "lwip/netifapi.h"
 #include "lwip/dns.h"
@@ -566,6 +567,10 @@ int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout);
 /// @brief Like nm_wireless_update_scan_result_ex; full_channel selects softAP
 ///        tear-down (1) vs same-channel keep-AP scan (0). HaLow ignores the flag.
 int nm_wireless_update_scan_result_mode(const char *if_name, uint32_t timeout, int full_channel);
+
+/// @brief Full-channel scan that restores softAP immediately but leaves STA
+///        rejoin to the caller (used by BLE provisioning scan).
+int nm_wireless_update_scan_result_deferred_sta(const char *if_name, uint32_t timeout, bool *sta_paused_out);
 
 /// @brief Re-home WiFi softAP onto channel when UP and mismatched.
 int nm_wifi_ap_align_to_channel(uint8_t channel);

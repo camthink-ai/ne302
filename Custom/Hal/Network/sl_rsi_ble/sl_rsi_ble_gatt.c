@@ -28,6 +28,19 @@
 #define SL_BLE_GATT_ADV_CHANNEL_MAP   0x07
 #define SL_BLE_GATT_CCCD_VALUE_MASK   0x03    // notification | indication bits
 
+// Preferred LE connection parameters requested once the operational link is
+// encrypted (Apple CoreBluetooth guidelines: min >= 15 ms, min + 15 <= max,
+// latency <= 30, supervision timeout <= 6000 ms). The wider 6 s supervision
+// timeout keeps the link alive across 2.4 GHz Wi-Fi scan/AP-restore bursts
+// without slowing GATT exchanges.
+#define SL_BLE_GATT_CONN_INT_MIN          12  // 15 ms, in 1.25 ms units
+#define SL_BLE_GATT_CONN_INT_MAX          24  // 30 ms, in 1.25 ms units
+#define SL_BLE_GATT_CONN_LATENCY           0
+#define SL_BLE_GATT_SUPERVISION_TIMEOUT  600  // 6000 ms, in 10 ms units
+// Delay conn-param request slightly after encryption so GATT discovery, MTU
+// exchange, and Android/Windows post-connect procedures settle without LMP collision.
+#define SL_BLE_GATT_CONN_PARAM_DELAY_MS  800
+
 // SMP: Just Works with bonding, No Input No Output.
 #define SL_BLE_GATT_SMP_IO_CAP_NO_INPUT_NO_OUTPUT   0x03
 // rsi_ble_set_smp_pairing_cap_data() auth_req bits: BIT(1) bonding, BIT(2)
@@ -65,6 +78,7 @@ typedef enum {
     SL_BLE_GATT_MSG_WRITE,
     SL_BLE_GATT_MSG_READ,
     SL_BLE_GATT_MSG_BOND_RECYCLE,
+    SL_BLE_GATT_MSG_CONN_PARAMS,
 } sl_ble_gatt_msg_type_t;
 
 // The pairing ceremony link is encrypted with the short-term key, which the
@@ -130,6 +144,9 @@ typedef struct {
         struct {
             uint32_t conn_gen;
         } bond_recycle;
+        struct {
+            uint32_t conn_gen;
+        } conn_params;
     } u;
 } sl_ble_gatt_msg_t;
 
@@ -146,12 +163,14 @@ typedef struct {
     volatile uint16_t mtu;
     volatile uint32_t conn_gen;   ///< bumped on every connect/disconnect/quiesce
     volatile uint32_t recycle_gen;
+    volatile uint32_t conn_param_gen;
     volatile bool worker_in_cmd;
 
     osThreadId_t worker;
     osMessageQueueId_t free_q;
     osMessageQueueId_t work_q;
     osTimerId_t bond_recycle_timer;
+    osTimerId_t conn_param_timer;
 
     rsi_bt_event_le_security_keys_t security_keys;
 } sl_ble_gatt_state_t;
@@ -251,11 +270,18 @@ static void sl_ble_gatt_connect_cb(rsi_ble_event_conn_status_t *conn_status)
 
 static void sl_ble_gatt_enhanced_connect_cb(rsi_ble_event_enhance_conn_status_t *conn_status)
 {
+    unsigned int_x100;
+
     // CONN_STATUS and ENHANCE_CONN_STATUS can both report the same link; the
     // worker also deduplicates by peer address if both queue back-to-back.
     if (g_gatt.connected && memcmp(g_gatt.peer_addr, conn_status->dev_addr, RSI_DEV_ADDR_LEN) == 0) {
         return;
     }
+    int_x100 = (unsigned)conn_status->conn_interval * 125U;
+    LOG_DRV_INFO("BLE link params: interval=%u.%02u ms latency=%u timeout=%u ms\r\n",
+                 int_x100 / 100U, int_x100 % 100U,
+                 (unsigned)conn_status->conn_latency,
+                 (unsigned)conn_status->supervision_timeout * 10U);
     sl_ble_gatt_queue_connect(conn_status->dev_addr, conn_status->status);
 }
 
@@ -272,6 +298,24 @@ static void sl_ble_gatt_disconnect_cb(rsi_ble_event_disconnect_t *disconnect, ui
     memcpy(msg->u.disconnect.dev_addr, disconnect->dev_addr, RSI_DEV_ADDR_LEN);
     msg->u.disconnect.reason = reason;
     sl_ble_gatt_msg_post(idx);
+}
+
+static void sl_ble_gatt_conn_update_cb(rsi_ble_event_conn_update_t *conn_update, uint16_t resp_status)
+{
+    unsigned int_x100;
+
+    if (conn_update == NULL) {
+        return;
+    }
+    if (resp_status != RSI_SUCCESS) {
+        LOG_DRV_WARN("BLE conn params update rejected: status=0x%X\r\n", resp_status);
+        return;
+    }
+    int_x100 = (unsigned)conn_update->conn_interval * 125U;
+    LOG_DRV_INFO("BLE conn params updated: status=0x%X interval=%u.%02u ms latency=%u timeout=%u ms\r\n",
+                 resp_status, int_x100 / 100U, int_x100 % 100U,
+                 (unsigned)conn_update->conn_latency,
+                 (unsigned)conn_update->timeout * 10U);
 }
 
 static void sl_ble_gatt_write_cb(uint16_t event_id, rsi_ble_event_write_t *write_event)
@@ -431,6 +475,9 @@ static void sl_ble_gatt_handle_connect(const uint8_t dev_addr[RSI_DEV_ADDR_LEN],
     if (g_gatt.bond_recycle_timer != NULL) {
         osTimerStop(g_gatt.bond_recycle_timer);
     }
+    if (g_gatt.conn_param_timer != NULL) {
+        osTimerStop(g_gatt.conn_param_timer);
+    }
 
     g_gatt.conn_gen++;
     memcpy(g_gatt.peer_addr, dev_addr, RSI_DEV_ADDR_LEN);
@@ -456,10 +503,31 @@ static void sl_ble_gatt_handle_connect(const uint8_t dev_addr[RSI_DEV_ADDR_LEN],
     }
 }
 
+/// @brief Request a wider supervision timeout once the operational link is
+///        encrypted so shared-radio Wi-Fi scans do not trigger central timeouts.
+static void sl_ble_gatt_request_conn_params(const uint8_t dev_addr[RSI_DEV_ADDR_LEN])
+{
+    int32_t status = rsi_ble_conn_params_update(dev_addr,
+                                                SL_BLE_GATT_CONN_INT_MIN,
+                                                SL_BLE_GATT_CONN_INT_MAX,
+                                                SL_BLE_GATT_CONN_LATENCY,
+                                                SL_BLE_GATT_SUPERVISION_TIMEOUT);
+    if (status != RSI_SUCCESS) {
+        LOG_DRV_WARN("BLE conn params update request failed: %ld (0x%lX)\r\n", (long)status, (unsigned long)status);
+    } else {
+        LOG_DRV_INFO("BLE conn params update requested: timeout=%u ms\r\n",
+                     (unsigned)SL_BLE_GATT_SUPERVISION_TIMEOUT * 10U);
+    }
+}
+
 static void sl_ble_gatt_handle_encrypt(const rsi_bt_event_encryption_enabled_t *enc, uint16_t encrypt_status)
 {
     sl_ble_gatt_bond_t bond;
     bool has_ltk = false;
+
+    if (!g_gatt.connected || memcmp(g_gatt.peer_addr, enc->dev_addr, RSI_DEV_ADDR_LEN) != 0) {
+        return;
+    }
 
     if ((encrypt_status != RSI_SUCCESS) || !(enc->enabled & SL_BLE_GATT_ENCRYPT_ENABLED)) {
         LOG_DRV_WARN("BLE encryption failed: status=0x%X enabled=0x%02X\r\n", encrypt_status, enc->enabled);
@@ -498,6 +566,11 @@ static void sl_ble_gatt_handle_encrypt(const rsi_bt_event_encryption_enabled_t *
         // SL_BLE_GATT_BOND_RECYCLE_MS
         g_gatt.recycle_gen = g_gatt.conn_gen;
         osTimerStart(g_gatt.bond_recycle_timer, SL_BLE_GATT_BOND_RECYCLE_MS);
+    } else if (g_gatt.conn_param_timer != NULL) {
+        g_gatt.conn_param_gen = g_gatt.conn_gen;
+        osTimerStart(g_gatt.conn_param_timer, SL_BLE_GATT_CONN_PARAM_DELAY_MS);
+    } else {
+        sl_ble_gatt_request_conn_params(enc->dev_addr);
     }
 }
 
@@ -568,6 +641,12 @@ static void sl_ble_gatt_handle_ltk_request(const rsi_bt_event_le_ltk_request_t *
     if (g_gatt.cbs && g_gatt.cbs->on_ltk_request) {
         accept = g_gatt.cbs->on_ltk_request(req->dev_addr, req->localediv, req->localrand, ltk);
     }
+    if (accept) {
+        // Re-encryption from a stored LTK proves an existing bond even when the
+        // peer connected with a rotated RPA (iOS/Android), so handle_encrypt()
+        // treats this as an operational link rather than a fresh STK ceremony.
+        g_gatt.peer_bonded = true;
+    }
     LOG_DRV_INFO("BLE ltk request: ediv=0x%04X %s\r\n", req->localediv, accept ? "accepted" : "rejected");
     status = rsi_ble_ltk_req_reply((uint8_t *)req->dev_addr, accept ? SL_BLE_GATT_LTK_REPLY_UNAUTH : 0, ltk);
     if (status != RSI_SUCCESS) {
@@ -587,6 +666,21 @@ static void sl_ble_gatt_bond_recycle_cb(void *argument)
     }
     msg->type = SL_BLE_GATT_MSG_BOND_RECYCLE;
     msg->u.bond_recycle.conn_gen = g_gatt.recycle_gen;
+    sl_ble_gatt_msg_post(idx);
+}
+
+static void sl_ble_gatt_conn_param_cb(void *argument)
+{
+    uint32_t idx;
+    sl_ble_gatt_msg_t *msg;
+
+    (void)argument;
+    msg = sl_ble_gatt_msg_alloc(&idx);
+    if (msg == NULL) {
+        return;
+    }
+    msg->type = SL_BLE_GATT_MSG_CONN_PARAMS;
+    msg->u.conn_params.conn_gen = g_gatt.conn_param_gen;
     sl_ble_gatt_msg_post(idx);
 }
 
@@ -650,6 +744,12 @@ static void sl_ble_gatt_worker(void *argument)
                 }
                 break;
 
+            case SL_BLE_GATT_MSG_CONN_PARAMS:
+                if (g_gatt.connected && g_gatt.encrypted && g_gatt.conn_gen == msg->u.conn_params.conn_gen) {
+                    sl_ble_gatt_request_conn_params(g_gatt.peer_addr);
+                }
+                break;
+
             case SL_BLE_GATT_MSG_SMP_FAILED:
                 LOG_DRV_WARN("BLE smp failed: status=0x%X\r\n", msg->u.smp_failed.status);
                 if (g_gatt.cbs && g_gatt.cbs->on_encrypt) {
@@ -661,6 +761,9 @@ static void sl_ble_gatt_worker(void *argument)
                 LOG_DRV_INFO("BLE disconnected: reason=0x%X\r\n", msg->u.disconnect.reason);
                 if (g_gatt.bond_recycle_timer != NULL) {
                     osTimerStop(g_gatt.bond_recycle_timer);   // the ceremony link is already gone
+                }
+                if (g_gatt.conn_param_timer != NULL) {
+                    osTimerStop(g_gatt.conn_param_timer);
                 }
                 g_gatt.conn_gen++;
                 g_gatt.connected = false;
@@ -721,7 +824,9 @@ int32_t sl_ble_gatt_init(const sl_ble_gatt_cbs_t *cbs)
         sl_ble_gatt_disconnect_cb,
         NULL, NULL, NULL,               // le ping timeout, phy update, data length update
         sl_ble_gatt_enhanced_connect_cb,
-        NULL, NULL, NULL);
+        NULL,                           // directed advertise report
+        sl_ble_gatt_conn_update_cb,
+        NULL);                          // remote conn params request
 
     // Read request, write event, MTU and indication confirmation are only
     // registered by the legacy monolithic function.
@@ -756,6 +861,9 @@ int32_t sl_ble_gatt_init(const sl_ble_gatt_cbs_t *cbs)
     }
     if (g_gatt.bond_recycle_timer == NULL) {
         g_gatt.bond_recycle_timer = osTimerNew(sl_ble_gatt_bond_recycle_cb, osTimerOnce, NULL, NULL);
+    }
+    if (g_gatt.conn_param_timer == NULL) {
+        g_gatt.conn_param_timer = osTimerNew(sl_ble_gatt_conn_param_cb, osTimerOnce, NULL, NULL);
     }
     return RSI_SUCCESS;
 }
@@ -939,6 +1047,9 @@ void sl_ble_gatt_profile_invalidate(void)
     if (g_gatt.bond_recycle_timer != NULL) {
         osTimerStop(g_gatt.bond_recycle_timer);
     }
+    if (g_gatt.conn_param_timer != NULL) {
+        osTimerStop(g_gatt.conn_param_timer);
+    }
     g_gatt.conn_gen++;
     g_gatt.profile_valid = false;
     g_gatt.connected     = false;
@@ -965,6 +1076,9 @@ void sl_ble_gatt_quiesce_before_nwp_deinit(bool graceful)
     memcpy(peer_addr, g_gatt.peer_addr, RSI_DEV_ADDR_LEN);
     if (g_gatt.bond_recycle_timer != NULL) {
         osTimerStop(g_gatt.bond_recycle_timer);
+    }
+    if (g_gatt.conn_param_timer != NULL) {
+        osTimerStop(g_gatt.conn_param_timer);
     }
 
     if (graceful && sl_si91x_is_device_initialized() && rsi_ble_state_is_enabled()) {
