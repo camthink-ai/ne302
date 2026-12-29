@@ -1994,6 +1994,35 @@ int nm_wireless_update_scan_result_mode(const char *if_name, uint32_t timeout, i
     return AICAM_OK;
 }
 
+int nm_wireless_update_scan_result_deferred_sta(const char *if_name, uint32_t timeout, bool *sta_paused_out)
+{
+    int ret = 0;
+
+    if (sta_paused_out != NULL) {
+        *sta_paused_out = false;
+    }
+    if (if_name == NULL) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+
+#if NETIF_WIFI_HALOW_IS_ENABLE
+    if (strcmp(if_name, NETIF_NAME_WIFI_HALOW) == 0) {
+        ret = mm_halow_update_storage_scan_result(timeout);
+    } else
+#endif
+    if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 || strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
+        ret = sl_net_update_strorage_scan_result_deferred_sta(timeout, sta_paused_out);
+    } else {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+
+    if (ret != 0) {
+        LOG_DRV_ERROR("wireless update scan (deferred STA) on %s failed(ret = %d)!", if_name, ret);
+        return ret;
+    }
+    return AICAM_OK;
+}
+
 int nm_wifi_ap_align_to_channel(uint8_t channel)
 {
     return sl_net_ap_align_to_channel(channel);

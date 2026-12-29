@@ -391,6 +391,17 @@ aicam_result_t communication_disconnect_network(const char *if_name);
 aicam_result_t communication_start_network_scan(wireless_scan_callback_t callback);
 
 /**
+ * @brief Start full-channel network scan without synchronously rejoining STA
+ *        afterwards (caller restores STA asynchronously, e.g. BLE provisioning).
+ * @param callback Callback function for scan results
+ * @param sta_paused_out Optional output: set true if STA was UP before the scan
+ *        and left paused by this call (evaluated atomically under sl_net_mutex)
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t communication_start_network_scan_deferred_sta(wireless_scan_callback_t callback,
+                                                             bool *sta_paused_out);
+
+/**
  * @brief Query whether a network scan is currently in progress
  * @return aicam_bool_t AICAM_TRUE if a scan is running
  */

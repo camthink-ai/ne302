@@ -227,6 +227,25 @@ aicam_result_t communication_start_network_scan(wireless_scan_callback_t callbac
     return fake.scan_result;
 }
 
+aicam_result_t communication_start_network_scan_deferred_sta(wireless_scan_callback_t callback,
+                                                             bool *sta_paused_out)
+{
+    (void)callback;
+    if (sta_paused_out != NULL) {
+        *sta_paused_out = false;
+    }
+    fake_record("start_network_scan_deferred_sta");
+    if (fake.scan_result != AICAM_ERROR_BUSY && fake.scan_result != AICAM_ERROR_NOT_INITIALIZED) {
+        if (fake.sta_connected) {
+            fake.sta_connected = false;
+            if (sta_paused_out != NULL) {
+                *sta_paused_out = true;
+            }
+        }
+    }
+    return fake.scan_result;
+}
+
 aicam_result_t communication_get_scan_results(network_scan_result_t *results, uint32_t max_count, uint32_t *count)
 {
     uint32_t copied = (fake.scan_count < max_count) ? fake.scan_count : max_count;

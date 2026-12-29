@@ -40,6 +40,7 @@
 typedef struct {
     uint32_t sections;
     uint32_t networks;                ///< the networks of the unit when the request started, NETWORK_BIT per type
+    bool rejoin_paused_sta;           ///< earlier scan paused STA; restore unless wifi configured or switching off wifi
     char wifi_ssid[NETIF_SSID_VALUE_SIZE];
     char wifi_password[NETIF_PW_VALUE_SIZE];
     char wifi_bssid[18];
@@ -84,6 +85,7 @@ static ble_prov_plan_t g_plan IN_PSRAM;
 static ble_prov_scan_item_t g_scan_items[BLE_PROV_SCAN_SNAPSHOT_MAX] IN_PSRAM;
 static uint32_t g_scan_count;
 static volatile bool g_applying;
+static bool g_scan_paused_sta;        ///< bleProv thread only: STA was UP before a scan in this session
 
 // ==================== helpers ====================
 
@@ -520,6 +522,12 @@ void ble_prov_config_capabilities(cJSON *data, ct_prov_result_t *result)
 void ble_prov_config_scan_reset(void)
 {
     g_scan_count = 0;
+    g_scan_paused_sta = false;
+}
+
+bool ble_prov_config_scan_paused_sta(void)
+{
+    return g_scan_paused_sta;
 }
 
 /// @brief Join Wi-Fi, retrying with the device's own AP out of the way.
@@ -666,6 +674,7 @@ void ble_prov_config_scan(const char *section, const char *cursor, cJSON *data, 
         start = (uint32_t)value;
     } else {
         aicam_result_t ret;
+        bool sta_paused = false;
 
         g_scan_count = 0;
         results = (network_scan_result_t *)buffer_calloc(MAX_SCAN_RESULTS, sizeof(*results));
@@ -673,17 +682,22 @@ void ble_prov_config_scan(const char *section, const char *cursor, cJSON *data, 
             fail(result, CTPROV_ERR_INTERNAL_ERROR, "out of memory");
             return;
         }
-        // Synchronous: pauses the AP and STA links for the ~10 s channel
-        // sweep, then returns the scan results immediately. STA rejoin (if the
-        // user cancels without configuring Wi-Fi) is deferred asynchronously
-        // via ble_prov_config_scan_rejoin() so the scan response never races
-        // the client timeout.
-        ret = communication_start_network_scan(NULL);
+        // Synchronous: pauses AP and STA for the full-channel sweep, restores AP
+        // immediately, and defers STA rejoin to ble_prov_config_scan_rejoin() /
+        // ble_prov_config_apply() so Wi-Fi reconnect does not starve BLE GATT.
+        ret = communication_start_network_scan_deferred_sta(NULL, &sta_paused);
+        if (sta_paused) {
+            g_scan_paused_sta = true;
+        }
         if (ret == AICAM_OK) {
             communication_get_scan_results(results, MAX_SCAN_RESULTS, &count);
             scan_snapshot_build(results, count);
         }
         buffer_free(results);
+        if (ret == AICAM_ERROR_BUSY) {
+            fail(result, CTPROV_ERR_BUSY, "network scan is already in progress");
+            return;
+        }
         if (ret != AICAM_OK) {
             fail(result, CTPROV_ERR_INTERNAL_ERROR, "network scan failed (%d)", (int)ret);
             return;
@@ -1228,6 +1242,10 @@ void ble_prov_config_set(const cJSON *sections, cJSON *data, ct_prov_result_t *r
         fail(result, CTPROV_ERR_STORAGE_FAILED, "failed to store the configuration (%d)", (int)ret);
         return;
     }
+    // Hand paused-STA ownership to the apply plan so bleProvApply never races
+    // session reset or a subsequent BLE session.
+    g_plan.rejoin_paused_sta = g_scan_paused_sta;
+    g_scan_paused_sta = false;
     LOG_SVC_INFO(LOG_TAG "config.set stored sections 0x%02X\r\n", (unsigned)present);
 
     stored = cJSON_AddArrayToObject(data, "stored");
@@ -1282,12 +1300,17 @@ static void apply_halow(void)
 void ble_prov_config_apply(void)
 {
     uint32_t present = g_plan.sections;
+    bool switching_off_wifi = ((present & SEC_COMM) != 0) && (g_plan.comm_type != COMM_TYPE_WIFI);
     aicam_result_t ret;
 
     // Network sections first, then the selector (section 7 of the config schema)
     if (present & SEC_WIFI) {
         ret = wifi_join(g_plan.wifi_ssid, (g_plan.wifi_bssid[0] != '\0') ? g_plan.wifi_bssid : NULL);
         LOG_SVC_INFO(LOG_TAG "apply wifi '%s': %d\r\n", g_plan.wifi_ssid, (int)ret);
+    } else if (!switching_off_wifi && g_plan.rejoin_paused_sta) {
+        // Earlier scan paused STA and this config.set kept Wi-Fi while updating
+        // other sections (e.g. MQTT/webhook): restore STA before reloading them.
+        ble_prov_config_scan_rejoin();
     }
     if (present & SEC_CELLULAR) {
         apply_cellular();

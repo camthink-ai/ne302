@@ -480,10 +480,11 @@ static void cb_scan(void *user, const char *section, const char *cursor, cJSON *
 {
     (void)user;
     ble_prov_config_scan(section, cursor, data, result);
-    if (result->code == CTPROV_OK && (cursor == NULL || cursor[0] == '\0')) {
+    if (ble_prov_config_scan_paused_sta()) {
         g_prov.scan_ran  = true;
-        // A fresh scan pauses STA regardless of any earlier config.set in this
-        // session; clear delivered so cancelling after scan still rejoins STA.
+        // A fresh scan paused STA regardless of any earlier config.set in this
+        // session (even if the sweep itself failed); clear delivered so cancelling
+        // after scan still rejoins STA.
         g_prov.delivered = false;
     }
 }
@@ -683,6 +684,7 @@ static void window_close(const char *why)
 
     if (need_scan_rejoin) {
         g_prov.rejoin_pending = true;
+        ble_prov_config_set_applying(true);
         apply_request();
     }
 }
@@ -707,6 +709,7 @@ static void ble_prov_apply_thread(void *argument)
         } else if (g_prov.rejoin_pending) {
             g_prov.rejoin_pending = false;
             ble_prov_config_scan_rejoin();
+            ble_prov_config_set_applying(false);
         }
     }
 }
@@ -803,6 +806,7 @@ static void handle_disconnect(void)
 
     if (need_scan_rejoin) {
         g_prov.rejoin_pending = true;
+        ble_prov_config_set_applying(true);
         apply_request();
     }
 

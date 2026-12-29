@@ -6,6 +6,7 @@
 #ifndef BLE_PROV_HOST_TESTS_STUB_COMMUNICATION_SERVICE_H
 #define BLE_PROV_HOST_TESTS_STUB_COMMUNICATION_SERVICE_H
 
+#include <stdbool.h>
 #include "aicam_types.h"
 // The real header reaches storage.h through service_interfaces.h
 #include "storage.h"
@@ -86,6 +87,8 @@ aicam_result_t communication_apply_wifi_credentials(const char *ssid, const char
 aicam_result_t communication_start_interface(const char *if_name);
 aicam_result_t communication_stop_interface(const char *if_name);
 aicam_result_t communication_start_network_scan(wireless_scan_callback_t callback);
+aicam_result_t communication_start_network_scan_deferred_sta(wireless_scan_callback_t callback,
+                                                             bool *sta_paused_out);
 aicam_result_t communication_get_scan_results(network_scan_result_t *results, uint32_t max_count, uint32_t *count);
 
 aicam_result_t communication_cellular_get_settings(cellular_connection_settings_t *settings);

@@ -1905,12 +1905,8 @@ wireless_scan_result_t *sl_net_get_strorage_scan_result(void)
     return &wifi_storage_scan_result;
 }
 
-int sl_net_update_strorage_scan_result(uint32_t timeout_ms)
-{
-    return sl_net_update_strorage_scan_result_mode(timeout_ms, 1);
-}
-
-int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channel)
+static int sl_net_update_scan_result_internal(uint32_t timeout_ms, int full_channel,
+                                              bool restore_sta, bool *sta_paused_out)
 {
     int ret = 0;
     netif_state_t ap_state = NETIF_STATE_DEINIT;
@@ -1919,6 +1915,10 @@ int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channe
     bool ap_link_up = false;
     bool tear_ap = true;
     uint8_t ap_ch = 0;
+
+    if (sta_paused_out != NULL) {
+        *sta_paused_out = false;
+    }
 
     if (wifi_scan_sem == NULL) {
         wifi_scan_sem = osSemaphoreNew(1, 0, NULL);
@@ -1952,6 +1952,9 @@ int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channe
     if (sta_link_up || (ap_link_up && tear_ap)) {
         sl_net_pause_links_for_scan(sta_link_up, ap_link_up, tear_ap);
     }
+    if (sta_paused_out != NULL) {
+        *sta_paused_out = (sta_link_up && !restore_sta);
+    }
 
     if (tear_ap) {
         ret = sl_net_prepare_extended_scan(&wifi_storage_scan_result);
@@ -1963,12 +1966,27 @@ int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channe
         ret = sl_net_acquire_scan_results(timeout_ms);
     }
 
-    if (sta_link_up || (ap_link_up && tear_ap)) {
-        sl_net_restore_links_after_scan(sta_link_up, ap_link_up && tear_ap);
+    if ((sta_link_up && restore_sta) || (ap_link_up && tear_ap)) {
+        sl_net_restore_links_after_scan(sta_link_up && restore_sta, ap_link_up && tear_ap);
     }
 
     osMutexRelease(sl_net_mutex);
     return ret;
+}
+
+int sl_net_update_strorage_scan_result(uint32_t timeout_ms)
+{
+    return sl_net_update_scan_result_internal(timeout_ms, 1, true, NULL);
+}
+
+int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channel)
+{
+    return sl_net_update_scan_result_internal(timeout_ms, full_channel, true, NULL);
+}
+
+int sl_net_update_strorage_scan_result_deferred_sta(uint32_t timeout_ms, bool *sta_paused_out)
+{
+    return sl_net_update_scan_result_internal(timeout_ms, 1, false, sta_paused_out);
 }
 
 int sl_net_ap_align_to_channel(uint8_t channel)
